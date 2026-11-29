@@ -164,7 +164,7 @@ docker compose --profile monitoring up -d
 
 ## Production Deployment
 
-Deployed on **Cranl** (https://wahb-broker.salehspace.dev) via Dockerfile + GitHub trigger; see the `cranl-deploy` skill. Kubernetes manifests in `k8s/` and a standalone image are also supported:
+Deployed on **Cranl** (https://wahb-broker.salehspace.dev) via Dockerfile + GitHub trigger; see [Deploying Wahb](../docs/deployment.md). Kubernetes manifests in `k8s/` and a standalone image are also supported:
 
 ```bash
 docker build -t aggregation-service:latest .
