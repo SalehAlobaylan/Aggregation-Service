@@ -32,7 +32,7 @@ import {
     deleteObjectsByKeys,
     isColdTierConfigured,
 } from '../../storage/client.js';
-import { runSweepForTenant, reconcileStorage } from '../../services/storage.service.js';
+import { runSweepForTenant, reconcileStorage, listConfiguredTierInventories } from '../../services/storage.service.js';
 import type { StorageSweepJob } from '../../queues/schemas.js';
 import { safeFailureCode, safeFailureSummary, safeJobMetadata } from '../../observability/job-projection.js';
 
@@ -116,6 +116,16 @@ interface PreviewSourceBody {
     limit?: number;
 }
 
+interface PullTrace {
+    origin: 'monid_t1_free' | 'monid_t2_paid' | 'native' | 'official_api' | 'enrichment' | 'unknown';
+    origin_label: string;
+    adapter_id: string | null;
+    tier_used: number | null;
+    cached: boolean;
+    settled_cost_usd: string | null;
+    latency_ms: number;
+}
+
 interface PreviewSourceResponse {
     success: boolean;
     message: string;
@@ -123,6 +133,7 @@ interface PreviewSourceResponse {
     normalized: number;
     skipped: number;
     errors: number;
+    pull_trace?: PullTrace;
     items: Array<{
         idempotencyKey: string;
         type: string;
@@ -130,8 +141,75 @@ interface PreviewSourceResponse {
         excerpt: string | null;
         author: string | null;
         originalUrl: string;
+        url?: string;
         publishedAt: string | null;
+        thumbnailUrl?: string | null;
+        durationSec?: number | null;
     }>;
+}
+
+function derivePreviewPullTrace(
+    sourceType: SourceType,
+    rawItems: Array<{ metadata?: Record<string, unknown> }>,
+    latencyMs: number,
+): PullTrace {
+    const provItem = rawItems.find(
+        (item) => item.metadata?.provider_provenance && typeof item.metadata.provider_provenance === 'object',
+    );
+    const prov = provItem?.metadata?.provider_provenance as Record<string, unknown> | undefined;
+    if (prov) {
+        const adapterId = typeof prov.adapter_id === 'string' ? prov.adapter_id : null;
+        const tierUsed = typeof prov.tier_used === 'number' ? prov.tier_used : null;
+        const cached = Boolean(prov.cached);
+        const settledCostUsd = typeof prov.settled_cost_usd === 'string' ? prov.settled_cost_usd : null;
+        let origin: PullTrace['origin'] = 'unknown';
+        let labelPrefix = 'External Provider';
+        if (tierUsed === 1) {
+            origin = 'monid_t1_free';
+            labelPrefix = 'Monid Tier 1 (Free)';
+        } else if (tierUsed === 2) {
+            origin = 'monid_t2_paid';
+            labelPrefix = 'Monid Tier 2 (Paid)';
+        } else if (tierUsed === 3) {
+            origin = 'official_api';
+            labelPrefix = 'Official API';
+        } else if (tierUsed === 0) {
+            origin = 'native';
+            labelPrefix = 'Native';
+        }
+        return {
+            origin,
+            origin_label: adapterId ? `${labelPrefix} · ${adapterId}` : labelPrefix,
+            adapter_id: adapterId,
+            tier_used: tierUsed,
+            cached,
+            settled_cost_usd: settledCostUsd,
+            latency_ms: latencyMs,
+        };
+    }
+
+    switch (sourceType) {
+        case 'RSS':
+            return { origin: 'native', origin_label: 'Direct RSS/Atom', adapter_id: 'native:rss', tier_used: 0, cached: false, settled_cost_usd: '0.000000000000', latency_ms: latencyMs };
+        case 'PODCAST':
+            return { origin: 'native', origin_label: 'Direct Podcast RSS', adapter_id: 'native:podcast', tier_used: 0, cached: false, settled_cost_usd: '0.000000000000', latency_ms: latencyMs };
+        case 'YOUTUBE':
+            return process.env.YOUTUBE_API_KEY
+                ? { origin: 'official_api', origin_label: 'YouTube Data API v3', adapter_id: 'official:youtube', tier_used: 3, cached: false, settled_cost_usd: '0.000000000000', latency_ms: latencyMs }
+                : { origin: 'native', origin_label: 'YouTube RSS + yt-dlp', adapter_id: 'native:youtube', tier_used: 0, cached: false, settled_cost_usd: '0.000000000000', latency_ms: latencyMs };
+        case 'WEBSITE':
+            return { origin: 'enrichment', origin_label: 'Scrapling (Enrichment)', adapter_id: 'enrichment:scrapling', tier_used: 0, cached: false, settled_cost_usd: '0.000000000000', latency_ms: latencyMs };
+        case 'TWITTER':
+            return { origin: 'enrichment', origin_label: 'Enrichment X Scraper', adapter_id: 'enrichment:twitter', tier_used: 0, cached: false, settled_cost_usd: '0.000000000000', latency_ms: latencyMs };
+        case 'TELEGRAM':
+            return { origin: 'native', origin_label: 'Telegram MTProto', adapter_id: 'native:telegram', tier_used: 0, cached: false, settled_cost_usd: '0.000000000000', latency_ms: latencyMs };
+        case 'REDDIT':
+            return process.env.REDDIT_CLIENT_ID
+                ? { origin: 'official_api', origin_label: 'Reddit OAuth API', adapter_id: 'official:reddit', tier_used: 3, cached: false, settled_cost_usd: '0.000000000000', latency_ms: latencyMs }
+                : { origin: 'unknown', origin_label: 'Unresolved', adapter_id: null, tier_used: null, cached: false, settled_cost_usd: null, latency_ms: latencyMs };
+        default:
+            return { origin: 'unknown', origin_label: 'Direct', adapter_id: null, tier_used: null, cached: false, settled_cost_usd: null, latency_ms: latencyMs };
+    }
 }
 
 export async function adminRoutes(fastify: FastifyInstance): Promise<void> {
@@ -245,6 +323,7 @@ export async function adminRoutes(fastify: FastifyInstance): Promise<void> {
             const safeLimit = Math.max(1, Math.min(limit, 20));
 
             try {
+                const startedAt = Date.now();
                 const result = await fetchFromSource({
                     id: `preview-${Date.now()}`,
                     type: sourceType,
@@ -254,6 +333,8 @@ export async function adminRoutes(fastify: FastifyInstance): Promise<void> {
                     pollIntervalMs: 0,
                     settings: settings || {},
                 });
+                const latencyMs = Date.now() - startedAt;
+                const pullTrace = derivePreviewPullTrace(sourceType, result.items, latencyMs);
 
                 const sampleItems = result.items.slice(0, safeLimit);
                 const normalization = normalizeBatch(sampleItems);
@@ -264,6 +345,7 @@ export async function adminRoutes(fastify: FastifyInstance): Promise<void> {
                     excerpt: item.excerpt,
                     author: item.author,
                     originalUrl: item.originalUrl,
+                    url: item.originalUrl,
                     publishedAt: item.publishedAt ? item.publishedAt.toISOString() : null,
                     // Rich media metadata for the "Add media source" preview.
                     thumbnailUrl: item.thumbnailUrl ?? null,
@@ -280,6 +362,7 @@ export async function adminRoutes(fastify: FastifyInstance): Promise<void> {
                     normalized: previewItems.length,
                     skipped: normalization.skipped,
                     errors: result.metadata.errors + normalization.errors.length,
+                    pull_trace: pullTrace,
                     items: previewItems,
                 });
             } catch (error) {
@@ -804,6 +887,28 @@ export async function adminRoutes(fastify: FastifyInstance): Promise<void> {
     // storage-mutation capability is granted by this service credential.
     fastify.get('/internal/storage/stats', { preHandler: verifyInternalServiceAuth }, storageStatsHandler);
 
+    /**
+     * GET /internal/storage/inventory
+     * Read-only complete key inventory across configured tiers for CMS storage
+     * reconciliation and missing-object quarantine.
+     */
+    fastify.get(
+        '/internal/storage/inventory',
+        { preHandler: verifyInternalServiceAuth },
+        async (_request, reply) => {
+            try {
+                const snapshot = await listConfiguredTierInventories();
+                cachedStats = null;
+                return reply.send(snapshot);
+            } catch (err) {
+                logger.error('storage.inventory: failed', err);
+                return reply.status(502).send({
+                    error: err instanceof Error ? err.message : 'storage inventory failed',
+                });
+            }
+        }
+    );
+
     interface DeleteObjectsBody {
         keys?: string[];
         content_ids?: string[];
@@ -974,6 +1079,8 @@ export async function adminRoutes(fastify: FastifyInstance): Promise<void> {
                     missing_objects: out.missingObjects,
                     orphan_count: out.orphanCount,
                     missing_count: out.missingCount,
+                    missing_item_count: out.missingItemCount,
+                    missing_items: out.missingItems,
                     scanned_object_count: out.scannedObjectCount,
                     scanned_cms_item_count: out.scannedCmsItemCount,
                     partial: out.partial,

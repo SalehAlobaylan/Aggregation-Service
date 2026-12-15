@@ -26,10 +26,12 @@ import {
   uploadFile,
   getStorageKey,
   objectExists,
+  isMissingObjectError,
   type StorageTier,
 } from "../storage/client.js";
 import { uploadFileWithManifest } from "../storage/manifest.js";
 import { generateChaptersViaEnrichment, EnrichmentRequestError } from "../ai/enrichment-client.js";
+import { extractYouTubeVideoId, harvestYouTubeCommentAnchors } from "../services/comment-anchors.js";
 import type {
   AtomizationChapter,
   AtomizationInputResponse,
@@ -226,6 +228,17 @@ export const createAtomizationWorker = () => createWorker({
           jobLogger.info("Using provider chapter boundaries", { contentItemId, chapterCount: chapters.length });
         } else {
           const windows = buildWindows(input.segments);
+          let commentAnchors: Awaited<ReturnType<typeof harvestYouTubeCommentAnchors>> = [];
+          if (String(input.item.source ?? "").toUpperCase() === "YOUTUBE") {
+            const ytVideoId = extractYouTubeVideoId(input.item.original_url);
+            if (ytVideoId && (input.item.duration_sec ?? 0) > 0) {
+              commentAnchors = await harvestYouTubeCommentAnchors(
+                ytVideoId,
+                (input.item.duration_sec ?? 0) * 1000,
+                input.item.tenant_id,
+              );
+            }
+          }
           const generated = await generateChaptersViaEnrichment(windows, {
             spendContext: { economics_attribution_ref: `content:${contentItemId}`, tenant_id: input.item.tenant_id, trigger_source: "media_atomization", system_run_id: stageClaim?.request_id ?? governed!.id },
             requestId: job.id,
@@ -233,6 +246,7 @@ export const createAtomizationWorker = () => createWorker({
             // Context determines count. A density preference must not force
             // an episode into equally sized, generically named parts.
             providerChapters: input.provider_chapters ?? undefined,
+            commentAnchors,
             minSec: minFeedUnitSeconds(input),
             maxSec: input.policy.hard_max_chapter_minutes * 60,
             signal,
@@ -244,7 +258,7 @@ export const createAtomizationWorker = () => createWorker({
             const detail = cause instanceof Error ? cause.message : "Planner unavailable";
             throw new ChapterPlanningError(`Chapter planning failed: ${detail.slice(0, 1500)}`);
           });
-          chapters = enforceFullCoverage(normalizeGeneratedChapters(generated, windows, input), input);
+          chapters = enforceFullCoverage(normalizeGeneratedChapters(generated, windows, input, commentAnchors), input);
           jobLogger.info("Using contextual transcript chapter boundaries", { contentItemId, chapterCount: chapters.length });
         }
       }
@@ -335,14 +349,47 @@ export const createAtomizationWorker = () => createWorker({
         reservationHeartbeat.unref();
         const parentMedia = await resolveParentMediaForAtomization(input);
         const downloadStartedAt = Date.now();
-        const parentDownload = await downloadStorageObject(
-          parentMedia.key,
-          parentMedia.tier,
-          `${contentItemId}_atomize`,
-          parentMedia.extension,
-          signal,
-          localReservation.sourceDir,
-        );
+        let parentDownload;
+        try {
+          parentDownload = await downloadStorageObject(
+            parentMedia.key,
+            parentMedia.tier,
+            `${contentItemId}_atomize`,
+            parentMedia.extension,
+            signal,
+            localReservation.sourceDir,
+          );
+        } catch (downloadErr) {
+          if (isMissingObjectError(downloadErr)) {
+            await cmsClient
+              .recordStorageArtifactEvent({
+                tenant_id: input.item.tenant_id,
+                content_item_id: contentItemId,
+                event_type: "missing_detected",
+                status: "error",
+                reason: "atomization_source_object_missing",
+                trigger: "atomization",
+                source: "aggregation_atomization_worker",
+                storage_tier: parentMedia.tier,
+                old_media_url: input.item.media_url ?? undefined,
+                artifact_keys: { missing_keys: [parentMedia.key] },
+                error: "parent source object missing from storage",
+                storage_state: "missing",
+                storage_state_reason: "atomization_source_object_missing",
+                storage_recovery_status: "at_risk",
+              })
+              .catch((eventErr) =>
+                jobLogger.warn("Failed to record missing parent storage artifact event", {
+                  contentItemId,
+                  error: eventErr instanceof Error ? eventErr.message : String(eventErr),
+                }),
+              );
+            throw new StorageSourceMissingError(
+              `Parent source object missing from ${parentMedia.tier} storage: ${parentMedia.key}`,
+            );
+          }
+          throw downloadErr;
+        }
         tempFiles.push(parentDownload.filePath);
         jobLogger.info("Atomization source ready", { contentItemId, elapsedMs: Date.now() - downloadStartedAt });
         const mediaInfo = await getMediaInfo(parentDownload.filePath, { signal });
@@ -934,6 +981,8 @@ attemptId: stageClaim?.attempt_id ?? governed?.attemptId,
             // Rejected before generation creation, scratch allocation or
             // downloads. This is a planning failure, not an uncertain upload.
             await cmsClient.failContentStage(stageClaim, "contextual_plan_invalid", error.message, job.id);
+          } else if (!hadActiveUnit && error instanceof StorageSourceMissingError) {
+            await cmsClient.failContentStage(stageClaim, "storage_object_missing", error.message, job.id);
           } else if (!hadActiveUnit && error instanceof CMSRequestError && (error.code === 'schema_contract_failure' || error.code === 'generation_plan_rejected' || error.code === 'generation_input_changed')) {
             await cmsClient.failContentStage(stageClaim, error.code, error.message, job.id);
           } else {
@@ -987,6 +1036,13 @@ async function enqueueChapterEmbeddingJobs(
       }
     }
     await aiQueue.add(job.name, job.data, job.options);
+  }
+}
+
+class StorageSourceMissingError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StorageSourceMissingError";
   }
 }
 

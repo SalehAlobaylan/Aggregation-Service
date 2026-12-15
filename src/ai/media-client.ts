@@ -35,6 +35,8 @@ export interface YouTubeCaptionImport {
     segments: TranscriptSegment[];
     chapters?: Array<{ start: number; end: number; title: string; source: 'youtube' | 'derived' }>;
     source: 'youtube_human' | 'youtube_auto';
+    provider?: 'youtube' | 'monid';
+    provenance?: 'source_caption' | 'monid_caption';
 }
 
 const TRANSCRIBE_TIMEOUT_MS = 600_000; // 10 min — long-form podcasts
@@ -116,7 +118,8 @@ export async function importYouTubeCaptionViaMedia(
             segments: caption.segments,
             chapters: caption.chapters ?? [],
             source: caption.source,
-            provider: 'youtube',
+            provider: caption.provider ?? 'youtube',
+            provenance: caption.provenance ?? 'source_caption',
         }),
         signal: requestSignal(opts.signal, 30_000),
     });

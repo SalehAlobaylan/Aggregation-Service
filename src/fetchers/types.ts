@@ -74,6 +74,8 @@ export interface Fetcher {
     fetch(config: SourceConfig, cursor?: string, signal?: AbortSignal): Promise<FetchResult>;
 }
 
+export type PullModeOverride = 'auto' | 'monid' | 'native' | 'official';
+
 /**
  * YouTube-specific config
  */
@@ -84,6 +86,7 @@ export interface YouTubeSourceConfig extends SourceConfig {
         playlistId?: string;
         searchQuery?: string;
         maxResults?: number;
+        pull_mode?: PullModeOverride;
     };
 }
 
@@ -119,6 +122,7 @@ export interface TelegramSourceConfig extends SourceConfig {
         maxAgeHours?: number;
         /** Minimum character count for text posts to be ingested (default 20). */
         minTextLength?: number;
+        pull_mode?: PullModeOverride;
     };
 }
 
@@ -130,8 +134,12 @@ export interface RedditSourceConfig extends SourceConfig {
     settings: {
         subreddit: string;
         sortBy?: 'hot' | 'new' | 'top' | 'rising';
+        sort?: 'hot' | 'new' | 'top' | 'rising';
         minScore?: number;
+        min_score?: number;
         limit?: number;
+        mode?: 'auto' | 'oauth' | 'monid';
+        pull_mode?: PullModeOverride;
     };
 }
 
@@ -145,6 +153,7 @@ export interface TwitterSourceConfig extends SourceConfig {
         userId?: string;
         username?: string;          // handle, if not derivable from url
         mode?: 'api' | 'scrape';
+        pull_mode?: PullModeOverride;
         minEngagement?: number;
         skipRetweets?: boolean;
         skipReplies?: boolean;

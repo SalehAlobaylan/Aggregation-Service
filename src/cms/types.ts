@@ -288,6 +288,7 @@ export interface AtomizationPolicy {
   preferred_playback_rendition: string;
   fallback_playback_rendition: string;
   audio_only_allowed: boolean;
+  prescreen_enabled?: boolean;
 }
 
 export interface AtomizationSegment {
@@ -314,6 +315,17 @@ export interface AtomizationChapter {
   // free text so the CMS Studio Autopilot trust gate keys on a fixed taxonomy.
   needs_review_code?: string | null;
   needs_review_codes?: string[];
+  hook_score?: number | null;
+  hook_type?: string | null;
+  hook_payoff_sec?: number | null;
+  comment_anchor_count?: number;
+  comment_anchors?: Array<{
+    timestamp_ms: number;
+    like_weight: number;
+    cluster_count: number;
+    excerpt_clean: string;
+  }>;
+  hook_audit_version?: string | null;
   media_url?: string;
   thumbnail_url?: string;
   playback_url?: string;
@@ -1002,10 +1014,20 @@ export interface UpdateEmbeddingRequest {
  */
 export interface InternalContentListItem {
   id: string;
+  tenant_id?: string;
   type: ContentType;
   source: SourceType;
   status: ContentStatus;
   original_url: string;
+  media_url?: string | null;
+  playback_url?: string | null;
+  fallback_playback_url?: string | null;
+  thumbnail_url?: string | null;
+  storage_tier?: string | null;
+  storage_state?: string | null;
+  file_size_bytes?: number;
+  media_renditions?: unknown;
+  retired_payload_at?: string | null;
   metadata: Record<string, unknown>;
 }
 

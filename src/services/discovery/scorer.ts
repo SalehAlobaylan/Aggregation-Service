@@ -29,6 +29,23 @@ export function scoreConfidence(
         recencyScore = ageDays <= 2 ? 1 : ageDays <= 7 ? 0.8 : ageDays <= 30 ? 0.5 : 0.2;
     }
 
-    const score = 0.6 * keywordScore + 0.2 * volumeScore + 0.2 * recencyScore;
-    return Math.round(score * 100) / 100;
+    const baseScore = 0.6 * keywordScore + 0.2 * volumeScore + 0.2 * recencyScore;
+
+    // Plan 02: blend outlier momentum ONLY when sample_size >= 5 and outlier_hit_rate is present,
+    // preserving exact legacy scoring whenever outlier metadata is absent.
+    if (
+        typeof health.outlier_sample_size === 'number' &&
+        health.outlier_sample_size >= 5 &&
+        typeof health.outlier_hit_rate === 'number' &&
+        Number.isFinite(health.outlier_hit_rate)
+    ) {
+        const hit = Math.max(0, Math.min(1, health.outlier_hit_rate));
+        const brRaw = typeof health.breakout_ratio === 'number' && health.breakout_ratio > 0 ? health.breakout_ratio : 0;
+        const brNorm = Math.min(1, Math.log1p(brRaw) / Math.log1p(3));
+        const outlierMomentum = 0.65 * hit + 0.35 * brNorm;
+        const blended = 0.85 * baseScore + 0.15 * outlierMomentum;
+        return Math.round(blended * 100) / 100;
+    }
+
+    return Math.round(baseScore * 100) / 100;
 }

@@ -109,6 +109,22 @@ export interface GeneratedChapterPlan {
     standalone_score?: number;
     contains_sponsor_or_intro?: boolean;
     needs_review_reason?: string | null;
+    hook_score?: number | null;
+    hook_type?: 'result_first' | 'question' | 'story' | 'contrarian' | 'insight' | 'transition_weak' | null;
+    hook_payoff_sec?: number | null;
+}
+
+export interface CommentAnchorPayload {
+    timestamp_ms: number;
+    like_weight: number;
+    cluster_count: number;
+    excerpt_clean: string;
+}
+
+export interface HeatmapPeakPayload {
+    start_sec: number;
+    end_sec: number;
+    value: number;
 }
 
 export async function generateChaptersViaEnrichment(
@@ -121,6 +137,8 @@ export async function generateChaptersViaEnrichment(
         minSec?: number;
         maxSec?: number;
         providerChapters?: { start: number; end?: number; title: string; source: string }[];
+        commentAnchors?: CommentAnchorPayload[];
+        heatmapPeaks?: HeatmapPeakPayload[];
         signal?: AbortSignal;
     } = {},
 ): Promise<GeneratedChapterPlan[]> {
@@ -136,6 +154,8 @@ export async function generateChaptersViaEnrichment(
             with_summary: true,
             language: opts.language,
             provider_chapters: opts.providerChapters,
+            ...(opts.commentAnchors && opts.commentAnchors.length > 0 ? { comment_anchors: opts.commentAnchors.slice(0, 15) } : {}),
+            ...(opts.heatmapPeaks && opts.heatmapPeaks.length > 0 ? { heatmap_peaks: opts.heatmapPeaks.slice(0, 15) } : {}),
         }),
         headers: {
             'Content-Type': 'application/json',

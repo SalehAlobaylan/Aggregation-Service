@@ -7,6 +7,12 @@ import { sourceProviderFetch as fetch } from '../services/source-provider-io.js'
 import { fetchTwitterProfile } from '../ai/enrichment-client.js';
 import { logger } from '../observability/logger.js';
 import { rateLimiter } from '../services/rate-limiter.js';
+import {
+    executeCapability,
+    normalizeTweetsToRawItems,
+    type TwitterUserTweetsInput,
+    type TwitterUserTweetsOutput,
+} from '../providers/index.js';
 import type { Fetcher, FetchResult, RawFetchedItem, SourceConfig, TwitterSourceConfig } from './types.js';
 
 /** Normalize a handle, @handle, or x.com/twitter.com URL to a bare handle. */
@@ -52,18 +58,52 @@ const scrapeAdapter: TwitterAdapter = {
         const { minEngagement = 0, skipRetweets = false, skipReplies = false } = config.settings;
 
         let profile;
+        let tier0Failed = false;
+        let tier0ErrMsg = '';
         try {
             profile = await fetchTwitterProfile(handle);
         } catch (error) {
+            tier0Failed = true;
+            tier0ErrMsg = (error as Error).message;
             logger.error('Twitter scrape fetch failed', error, { sourceId: config.id, handle });
-            return { items: [], hasMore: false, metadata: { totalFetched: 0, skipped: 0, errors: 1, reason: `Enrichment fetch failed: ${(error as Error).message}` } };
         }
-        if (!profile.exists) {
+        if (tier0Failed || (profile && !profile.exists && profile.rate_limited)) {
+            const meshEnv = await executeCapability<TwitterUserTweetsInput, TwitterUserTweetsOutput>({
+                capability: 'x.user_tweets',
+                input: { handle, limit: 20 },
+                triggerSource: 'twitter_fetcher_fallback',
+            });
+            if (meshEnv.status === 'ok' && meshEnv.payload) {
+                const normalized = normalizeTweetsToRawItems(
+                    meshEnv.payload,
+                    handle,
+                    { cursor, skipRetweets, skipReplies, minEngagement },
+                    meshEnv,
+                );
+                logger.info('Twitter tweets fetched via provider mesh fallback', {
+                    sourceId: config.id,
+                    handle,
+                    adapterId: meshEnv.adapter_id,
+                    fetched: normalized.items.length,
+                    skipped: normalized.skipped,
+                });
+                return {
+                    items: normalized.items,
+                    cursor: normalized.newestId,
+                    hasMore: false,
+                    metadata: { totalFetched: normalized.items.length, skipped: normalized.skipped, errors: 0 },
+                };
+            }
+            if (tier0Failed) {
+                return { items: [], hasMore: false, metadata: { totalFetched: 0, skipped: 0, errors: 1, reason: `Enrichment fetch failed: ${tier0ErrMsg}` } };
+            }
+        }
+        if (!profile || !profile.exists) {
             // Distinguish X's IP throttle (429) from a missing/protected account.
-            const reason = profile.rate_limited
+            const reason = profile?.rate_limited
                 ? `X has rate-limited this server's IP (429) on the public timeline endpoint — after heavy use this block can last hours. Fetching keeps retrying automatically; for reliable ingestion enable the official X API (set TWITTER_BEARER_TOKEN) or run from the production deployment.`
                 : `@${handle} has no public timeline (account may be protected, suspended, or renamed).`;
-            logger.warn('Twitter scrape: profile unavailable', { sourceId: config.id, handle, rateLimited: profile.rate_limited });
+            logger.warn('Twitter scrape: profile unavailable', { sourceId: config.id, handle, rateLimited: profile?.rate_limited });
             return { items: [], hasMore: false, metadata: { totalFetched: 0, skipped: 0, errors: 1, reason } };
         }
 
@@ -262,11 +302,49 @@ export const twitterFetcher: Fetcher = {
 
     async fetch(config: SourceConfig, cursor?: string): Promise<FetchResult> {
         const twitterConfig = config as TwitterSourceConfig;
-        // Syndication scrape is primary; the official API is an opt-in add-on.
-        const mode = twitterConfig.settings.mode || 'scrape';
+        const settings = twitterConfig.settings ?? {};
+        const pullMode = settings.pull_mode;
 
-        if (mode === 'api') {
+        if (pullMode === 'official' || settings.mode === 'api') {
             return apiAdapter.fetch(twitterConfig, cursor);
+        }
+
+        if (pullMode === 'monid') {
+            const handle = settings.username || parseXHandle(twitterConfig.url);
+            if (!handle) {
+                return { items: [], hasMore: false, metadata: { totalFetched: 0, skipped: 0, errors: 1, reason: 'No X handle could be resolved from this source.' } };
+            }
+            const { minEngagement = 0, skipRetweets = false, skipReplies = false } = settings;
+            const meshEnv = await executeCapability<TwitterUserTweetsInput, TwitterUserTweetsOutput>({
+                capability: 'x.user_tweets',
+                input: { handle, limit: 20 },
+                triggerSource: 'twitter_fetcher_monid_override',
+            });
+            if (meshEnv.status === 'ok' && meshEnv.payload) {
+                const normalized = normalizeTweetsToRawItems(
+                    meshEnv.payload,
+                    handle,
+                    { cursor, skipRetweets, skipReplies, minEngagement },
+                    meshEnv,
+                );
+                return {
+                    items: normalized.items,
+                    cursor: normalized.newestId,
+                    hasMore: false,
+                    metadata: { totalFetched: normalized.items.length, skipped: normalized.skipped, errors: 0 },
+                };
+            }
+            return {
+                items: [],
+                hasMore: false,
+                metadata: {
+                    totalFetched: 0,
+                    skipped: 0,
+                    errors: 1,
+                    unavailable: meshEnv.status === 'budget_blocked' || meshEnv.status === 'rate_limited',
+                    reason: `Twitter Monid provider mesh unavailable (${meshEnv.status}: ${meshEnv.error_code ?? 'unknown'}).`,
+                },
+            };
         }
 
         logger.info('Fetching Twitter content', { sourceId: config.id, mode: 'scrape' });
@@ -274,7 +352,7 @@ export const twitterFetcher: Fetcher = {
 
         // Self-heal: if syndication returned nothing (e.g. X 429-banned this IP) and
         // an official-API token is configured, transparently retry via the API.
-        if (result.items.length === 0 && result.metadata.errors > 0 && process.env['TWITTER_BEARER_TOKEN']) {
+        if (pullMode !== 'native' && result.items.length === 0 && result.metadata.errors > 0 && process.env['TWITTER_BEARER_TOKEN']) {
             logger.warn('Twitter syndication failed — falling back to official API', {
                 sourceId: config.id, reason: result.metadata.reason,
             });

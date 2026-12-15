@@ -9,7 +9,117 @@ import { resolveFeeds } from './feed-resolver.js';
 import { validateFeed } from './validator.js';
 import { scoreConfidence } from './scorer.js';
 import { searchYouTubeChannels, searchYouTubePodcasts, fetchYouTubeChannel } from '../../ai/enrichment-client.js';
+import { executeCapability } from '../../providers/index.js';
+import { itunesSearch } from '../itunes-search.js';
+import { computeChannelOutlierMetrics } from './outlier-metrics.js';
+import { arabicShowFingerprint, isSameArabicShow } from './show-dedupe.js';
 import type { DiscoveryProfileInput, SuggestionCandidate } from './types.js';
+
+/**
+ * Discover Arabic/topic podcasts on Spotify via Plan 01 `spotify.podcast_search`,
+ * resolving to RSS via Apple iTunes where possible and flagging unresolved
+ * Spotify-only shows as `playback_acquirable: false` (blocked from CMS approval).
+ */
+export async function discoverSpotifyPodcasts(
+    profile: DiscoveryProfileInput,
+    seen: Set<string>,
+    seenFingerprints: Set<string>,
+    maxSuggestions: number,
+): Promise<SuggestionCandidate[]> {
+    const out: SuggestionCandidate[] = [];
+    const country = (profile.languages ?? []).includes('ar') ? 'SA' : 'US';
+    const queries = (profile.keywords && profile.keywords.length > 0 ? profile.keywords : [profile.name]).slice(0, 3);
+
+    for (const q of queries) {
+        if (out.length >= maxSuggestions) break;
+        const env = await executeCapability<
+            { query: string; limit: number },
+            { shows: Array<{ id: string; name: string; publisher?: string | null; description?: string | null; image_url?: string | null; total_episodes?: number | null }> }
+        >({
+            capability: 'spotify.podcast_search',
+            input: { query: q, limit: 10 },
+            triggerSource: 'media_finding_spotify',
+        });
+        if (env.status !== 'ok' || !env.payload) continue;
+
+        for (const show of env.payload.shows) {
+            if (out.length >= maxSuggestions) break;
+            if (!show.id || !show.name) continue;
+            const fp = arabicShowFingerprint(show.name, show.publisher);
+            if (fp && seenFingerprints.has(fp)) continue;
+
+            let resolvedRss: string | null = null;
+            if (itunesSearch.isEnabled()) {
+                try {
+                    const it = await itunesSearch.searchPodcasts(show.name, 5, country);
+                    const match = it.results.find(
+                        (r) => r.feedUrl && isSameArabicShow({ title: r.collectionName, publisher: r.artistName }, { title: show.name, publisher: show.publisher }),
+                    );
+                    if (match?.feedUrl) resolvedRss = match.feedUrl;
+                } catch {
+                    // leave unresolved
+                }
+            }
+
+            if (resolvedRss) {
+                const validated = await validateFeed(resolvedRss, profile.recencyDays).catch(() => null);
+                if (validated) {
+                    const canonicalKey = canonicalSourceKey(validated.finalUrl);
+                    if (canonicalKey && !seen.has(canonicalKey)) {
+                        seen.add(canonicalKey);
+                        if (fp) seenFingerprints.add(fp);
+                        const titles = validated.sampleItems.map((s) => s.title);
+                        out.push({
+                            name: show.name || validated.title || canonicalKey,
+                            type: 'PODCAST',
+                            feedUrl: validated.finalUrl,
+                            siteUrl: `https://open.spotify.com/show/${show.id}`,
+                            imageUrl: show.image_url ?? validated.imageUrl,
+                            language: validated.language,
+                            canonicalKey,
+                            confidence: scoreConfidence(profile.keywords ?? [], titles, validated.health),
+                            health: {
+                                ...validated.health,
+                                spotify_show_id: show.id,
+                                playback_acquirable: true,
+                            },
+                            sampleItems: validated.sampleItems,
+                            discoveredVia: 'spotify',
+                        });
+                        continue;
+                    }
+                }
+            }
+
+            const spKey = `sp:show:${show.id}`;
+            if (seen.has(spKey)) continue;
+            seen.add(spKey);
+            if (fp) seenFingerprints.add(fp);
+            const health = {
+                items_count: show.total_episodes ?? 0,
+                last_item_at: null,
+                parse_ok: false,
+                image: show.image_url ?? undefined,
+                bio: show.description ?? show.name,
+                spotify_show_id: show.id,
+                playback_acquirable: false,
+            };
+            out.push({
+                name: show.name,
+                type: 'PODCAST',
+                feedUrl: `https://open.spotify.com/show/${show.id}`,
+                imageUrl: show.image_url ?? undefined,
+                canonicalKey: spKey,
+                confidence: scoreConfidence(profile.keywords ?? [], [show.name], health),
+                health,
+                sampleItems: [{ title: show.name }],
+                discoveredVia: 'spotify',
+            });
+        }
+    }
+
+    return out;
+}
 
 export async function runDiscovery(profile: DiscoveryProfileInput): Promise<SuggestionCandidate[]> {
     const provider = getSearchProvider(profile);
@@ -25,6 +135,7 @@ export async function runDiscovery(profile: DiscoveryProfileInput): Promise<Sugg
     const out: SuggestionCandidate[] = [];
     const seen = new Set<string>();
     const seenHosts = new Set<string>(); // one feed per host (kills /feed vs /rss dupes)
+    const seenFingerprints = new Set<string>(); // cross-platform Arabic show dedupe
 
     // Media (podcasts): iTunes returns feed URLs directly, so validate them in
     // PARALLEL batches. A deep keyword result set (40-50 shows) would otherwise
@@ -51,6 +162,8 @@ export async function runDiscovery(profile: DiscoveryProfileInput): Promise<Sugg
                 if (seen.has(canonicalKey)) continue;
                 seen.add(r.pre);
                 seen.add(canonicalKey);
+                const fp = arabicShowFingerprint(titleByUrl.get(r.u) || r.v.title || '');
+                if (fp) seenFingerprints.add(fp);
                 const titles = r.v.sampleItems.map((s) => s.title);
                 out.push({
                     name: titleByUrl.get(r.u) || r.v.title || canonicalKey,
@@ -66,6 +179,11 @@ export async function runDiscovery(profile: DiscoveryProfileInput): Promise<Sugg
                     discoveredVia: 'itunes',
                 });
             }
+        }
+        const spotifyOut = await discoverSpotifyPodcasts(profile, seen, seenFingerprints, Math.max(4, Math.floor(maxSuggestions / 2))).catch(() => []);
+        for (const sp of spotifyOut) {
+            if (out.length >= maxSuggestions) break;
+            out.push(sp);
         }
     }
 
@@ -208,7 +326,27 @@ export async function runDiscovery(profile: DiscoveryProfileInput): Promise<Sugg
                 const canonicalKey = `yt:${info.channel_id}`;
                 if (seen.has(canonicalKey)) continue;
                 seen.add(canonicalKey);
-                const health = { items_count: titles.length, last_item_at: null, parse_ok: true };
+                const outlierMetrics = computeChannelOutlierMetrics(
+                    info.videos.map((v, idx) => ({
+                        id: (v as { id?: string; video_id?: string }).id ?? (v as { video_id?: string }).video_id ?? String(idx),
+                        views: (v as { views?: number; view_count?: number }).views ?? (v as { view_count?: number }).view_count,
+                        durationSec: (v as { duration_sec?: number }).duration_sec,
+                    })),
+                    info.subscribers || undefined,
+                );
+                const health = {
+                    items_count: titles.length,
+                    last_item_at: null,
+                    parse_ok: true,
+                    ...(outlierMetrics.status === 'available'
+                        ? {
+                              outlier_hit_rate: outlierMetrics.outlierHitRate ?? undefined,
+                              breakout_ratio: outlierMetrics.breakoutRatio ?? undefined,
+                              outlier_sample_size: outlierMetrics.sampleSize,
+                              channel_median_views: outlierMetrics.channelMedianViews ?? undefined,
+                          }
+                        : {}),
+                };
                 out.push({
                     name: info.title || batch[j].fallbackTitle || info.channel_id,
                     type: 'YOUTUBE',
@@ -216,6 +354,9 @@ export async function runDiscovery(profile: DiscoveryProfileInput): Promise<Sugg
                     imageUrl: info.image_url ?? undefined,
                     canonicalKey,
                     confidence: scoreConfidence(profile.keywords ?? [], titles, health),
+                    outlierHitRate: outlierMetrics.outlierHitRate ?? undefined,
+                    breakoutRatio: outlierMetrics.breakoutRatio ?? undefined,
+                    outlierSampleSize: outlierMetrics.status === 'available' ? outlierMetrics.sampleSize : undefined,
                     health: {
                         ...health,
                         subscribers: info.subscribers || undefined,

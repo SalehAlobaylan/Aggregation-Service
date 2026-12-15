@@ -247,6 +247,28 @@ export async function getMetrics(): Promise<string> {
 /**
  * Get content type for Prometheus
  */
+export const externalProviderCallsTotal = new client.Counter({
+    name: 'wahb_external_provider_calls_total',
+    help: 'Total External Provider Mesh capability calls',
+    labelNames: ['capability', 'adapter', 'tier', 'status'],
+    registers: [registry],
+});
+
+export const externalProviderLatencyMs = new client.Histogram({
+    name: 'wahb_external_provider_latency_ms',
+    help: 'Latency in milliseconds of External Provider Mesh calls',
+    labelNames: ['capability', 'adapter', 'tier'],
+    buckets: [25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 20000],
+    registers: [registry],
+});
+
+export const externalProviderSchemaDriftTotal = new client.Counter({
+    name: 'wahb_external_provider_schema_drift_total',
+    help: 'Total Zod contract schema-drift rejections from external providers',
+    labelNames: ['capability', 'adapter'],
+    registers: [registry],
+});
+
 export function getContentType(): string {
     return registry.contentType;
 }

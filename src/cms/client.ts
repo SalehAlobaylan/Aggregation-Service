@@ -1671,6 +1671,7 @@ export const cmsClient = {
    */
   async listContentItems(
     params: {
+      tenant_id?: string;
       status?: string;
       source?: string;
       ids?: string[];
@@ -1680,6 +1681,7 @@ export const cmsClient = {
     requestId?: string,
   ): Promise<InternalContentListResponse> {
     const qs = new URLSearchParams();
+    if (params.tenant_id) qs.set("tenant_id", params.tenant_id);
     if (params.status) qs.set("status", params.status);
     if (params.source) qs.set("source", params.source);
     if (params.ids?.length) qs.set("ids", params.ids.join(","));
@@ -2524,6 +2526,132 @@ export const cmsClient = {
     captured_at?: string;
   }, requestId?: string): Promise<unknown> {
     return makeProtectedRequest("PUT", `/pipeline-lanes/${data.lane}/snapshot`, data, requestId);
+  },
+
+  /**
+   * GET /internal/external-providers/policy?tenant_id=X
+   * Bypasses ingestion's mandatory CMS circuit breaker with a 5s deadline.
+   */
+  async getExternalProviderPolicies(tenantId = "default"): Promise<{
+    tenant_id: string;
+    schema_ready: boolean;
+    policies: import("../providers/types.js").ExternalProviderPolicy[];
+    allowance: import("../providers/types.js").ExternalDataAllowance;
+  }> {
+    const qs = `?tenant_id=${encodeURIComponent(tenantId)}`;
+    return makeRequest(
+      "GET",
+      `/external-providers/policy${qs}`,
+      undefined,
+      undefined,
+      undefined,
+      5_000,
+    );
+  },
+
+  /**
+   * POST /internal/external-providers/health
+   * Bounded non-blocking adapter health rollup reporting (bypasses CMS breaker).
+   */
+  async reportExternalAdapterHealth(body: {
+    tenant_id: string;
+    rollups: Record<string, unknown>[];
+  }): Promise<unknown> {
+    return makeRequest(
+      "POST",
+      "/external-providers/health",
+      body,
+      undefined,
+      undefined,
+      5_000,
+    );
+  },
+
+  /**
+   * POST /internal/ai-spend/events
+   * Emits numeric external_data spend events (bypasses ingestion CMS breaker).
+   */
+  async emitExternalSpendEvents(body: {
+    events: Record<string, unknown>[];
+  }): Promise<unknown> {
+    return makeRequest(
+      "POST",
+      "/ai-spend/events",
+      body,
+      undefined,
+      undefined,
+      5_000,
+    );
+  },
+
+  /**
+   * PUT /internal/content-items/:id/upstream-signal
+   * Best-effort upsert of channel outlier metrics and pre-screen outcome.
+   */
+  async upsertMediaUpstreamSignal(
+    contentItemId: string,
+    body: {
+      comparable_format?: string;
+      sample_size?: number;
+      channel_median_views?: number | null;
+      item_views?: number | null;
+      channel_subscribers?: number | null;
+      outlier_multiplier?: number | null;
+      breakout_ratio?: number | null;
+      prescreen_status?: string;
+      prescreen_reason?: string | null;
+    },
+    requestId?: string,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    return makeRequest(
+      "PUT",
+      `/content-items/${encodeURIComponent(contentItemId)}/upstream-signal`,
+      body,
+      requestId,
+      signal,
+      5_000,
+    );
+  },
+
+  /**
+   * GET /internal/social-pulse/policy
+   */
+  async getSocialPulsePolicy(tenantId = "default"): Promise<{
+    tenant_id: string;
+    enabled: boolean;
+    sweep_interval_minutes: number;
+    min_mention_threshold: number;
+    min_platform_count: number;
+    weight_internal: number;
+    weight_news: number;
+    weight_pulse: number;
+  }> {
+    return makeRequest(
+      "GET",
+      `/social-pulse/policy?tenant_id=${encodeURIComponent(tenantId)}`,
+      undefined,
+      undefined,
+      undefined,
+      5_000,
+    );
+  },
+
+  /**
+   * POST /internal/social-pulse/signals
+   */
+  async postSocialPulseSignals(body: {
+    tenant_id: string;
+    signals: Record<string, unknown>[];
+  }): Promise<{ accepted: number; proposals_created: number; pii_rejected_examples: number }> {
+    return makeRequest(
+      "POST",
+      "/social-pulse/signals",
+      body,
+      undefined,
+      undefined,
+      10_000,
+    );
   },
 
   /**

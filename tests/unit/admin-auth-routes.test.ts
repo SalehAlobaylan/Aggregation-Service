@@ -72,6 +72,9 @@ vi.mock('../../src/workers/index.js', () => ({
 vi.mock('../../src/storage/client.js', async (importOriginal) => ({
     ...await importOriginal<typeof import('../../src/storage/client.js')>(),
     computeStorageUsage: vi.fn().mockResolvedValue({ usedBytes: 4096, objectCount: 7, byArtifactType: { media: 4096 } }),
+    listAllObjects: vi.fn(async function* () {
+        yield [{ Key: 'content/11111111-2222-3333-4444-555555555555/processed.mp4', Size: 4096 }];
+    }),
     isColdTierConfigured: vi.fn().mockReturnValue(false),
 }));
 
@@ -163,6 +166,23 @@ describe('Admin auth and route protections', () => {
             expect(admin.statusCode).toBe(401);
             expect(mocks.queueClean).not.toHaveBeenCalled();
             expect(mocks.queueDrain).not.toHaveBeenCalled();
+        } finally { await server.close(); }
+    });
+
+    it('gates /internal/storage/inventory with internal service auth', async () => {
+        const server = await buildServer();
+        try {
+            const anonymous = await server.inject({ method: 'GET', url: '/internal/storage/inventory' });
+            expect(anonymous.statusCode).toBe(401);
+            const wrong = await server.inject({ method: 'GET', url: '/internal/storage/inventory', headers: { authorization: 'Bearer wrong' } });
+            expect(wrong.statusCode).toBe(401);
+            const ok = await server.inject({ method: 'GET', url: '/internal/storage/inventory', headers: { authorization: 'Bearer storage-read-token' } });
+            expect(ok.statusCode).toBe(200);
+            expect(ok.json()).toMatchObject({
+                complete: true,
+                scanned_object_count: 1,
+                cold_enabled: false,
+            });
         } finally { await server.close(); }
     });
 

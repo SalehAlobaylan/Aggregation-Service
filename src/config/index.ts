@@ -149,6 +149,11 @@ const configSchema = z.object({
     // Optional - Tavily web search (source discovery; crawl-only fallback when unset)
     tavilyApiKey: z.string().nullable().default(null),
 
+    // Optional - Monid External Provider Mesh (boot-time secret & base URL only;
+    // all capability routing, tier toggles, and maxCost caps live in CMS DB).
+    monidApiKey: z.string().trim().min(1).nullable().default(null),
+    monidBaseUrl: urlSchema.default('https://api.monid.ai'),
+
     // Optional - iTunes Search
     enableItunesSearch: z.preprocess(
         (val) => val === undefined ? true : val,
@@ -242,6 +247,9 @@ function mapEnvToConfig(): Record<string, unknown> {
 
         tavilyApiKey: process.env.TAVILY_API_KEY || null,
 
+        monidApiKey: process.env.MONID_API_KEY || null,
+        monidBaseUrl: process.env.MONID_BASE_URL || undefined,
+
         enableItunesSearch: process.env.ENABLE_ITUNES_SEARCH,
         adminJwtIssuer: process.env.ADMIN_JWT_ISSUER,
         adminJwtAudience: process.env.ADMIN_JWT_AUDIENCE,
@@ -319,6 +327,8 @@ export function getRedactedConfig(cfg: Config): Record<string, unknown> {
         telegramSessionString: cfg.telegramSessionString ? '[CONFIGURED]' : null,
         redditClientId: cfg.redditClientId ? '[CONFIGURED]' : null,
         twitterBearerToken: cfg.twitterBearerToken ? '[CONFIGURED]' : null,
+        monidApiKey: cfg.monidApiKey ? '[CONFIGURED]' : null,
+        monidBaseUrl: cfg.monidBaseUrl,
         adminJwtIssuer: cfg.adminJwtIssuer,
         adminJwtAudience: cfg.adminJwtAudience,
         adminAllowedRoles: cfg.adminAllowedRoles,

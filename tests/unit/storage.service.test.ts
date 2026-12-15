@@ -18,6 +18,16 @@ const mocks = vi.hoisted(() => ({
     getQueue: vi.fn(),
 }));
 
+vi.mock('../../src/config/index.js', () => ({
+    config: {
+        storageBucket: 'wahb-local',
+        storagePublicUrl: 'http://127.0.0.1:59000/wahb-local',
+        coldStorageEnabled: false,
+        coldStorageBucket: null,
+        coldStoragePublicUrl: null,
+    },
+}));
+
 vi.mock('../../src/cms/client.js', () => ({
     cmsClient: {
         getStorageOpBudget: mocks.getStorageOpBudget,
@@ -64,7 +74,8 @@ vi.mock('../../src/observability/logger.js', () => ({
     },
 }));
 
-import { reconcileStorage, runSweepForTenant } from '../../src/services/storage.service.js';
+import { listConfiguredTierInventories, reconcileStorage, runSweepForTenant } from '../../src/services/storage.service.js';
+import { config } from '../../src/config/index.js';
 import type { StoragePolicy } from '../../src/cms/types.js';
 
 function policy(overrides: Partial<StoragePolicy> = {}): StoragePolicy {
@@ -233,6 +244,10 @@ describe('runSweepForTenant delete safety', () => {
 describe('reconcileStorage', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+        mocks.isColdTierConfigured.mockReturnValue(false);
+        (config as Record<string, unknown>).coldStorageEnabled = false;
+        (config as Record<string, unknown>).coldStorageBucket = null;
+        (config as Record<string, unknown>).coldStoragePublicUrl = null;
     });
 
     it('indexes object keys by content id instead of treating existing CMS objects as orphan', async () => {
@@ -267,5 +282,104 @@ describe('reconcileStorage', () => {
         ]);
         expect(result.scannedObjectCount).toBe(4);
         expect(result.partial).toBe(false);
+    });
+
+    it('detects missing storage-hosted media on an empty bucket while skipping external URLs and in-flight/already-missing rows', async () => {
+        async function* emptyPages() {
+            // Empty MinIO bucket
+        }
+        mocks.listAllObjects.mockImplementation(emptyPages);
+        mocks.listContentItems.mockResolvedValue({
+            data: [
+                {
+                    id: '11111111-2222-3333-4444-555555555555',
+                    type: 'PODCAST',
+                    source: 'PODCAST',
+                    status: 'READY',
+                    original_url: 'https://example.com/ep1.mp3',
+                    media_url: 'http://127.0.0.1:59000/wahb-local/content/11111111-2222-3333-4444-555555555555/processed.m4a',
+                    playback_url: 'http://127.0.0.1:59000/wahb-local/content/11111111-2222-3333-4444-555555555555/audio-standard-128k.m4a?v=1',
+                    media_renditions: [{ url: 'http://127.0.0.1:59000/wahb-local/content/11111111-2222-3333-4444-555555555555/audio-high-192k.m4a' }],
+                    thumbnail_url: 'https://external.cdn.example/thumb.jpg',
+                    storage_state: 'hot',
+                    file_size_bytes: 5_000_000,
+                    metadata: {},
+                },
+                {
+                    id: '22222222-2222-3333-4444-555555555555',
+                    type: 'NEWS',
+                    source: 'RSS',
+                    status: 'READY',
+                    original_url: 'https://news.example/story',
+                    thumbnail_url: 'https://news.example/hero.jpg',
+                    storage_state: 'hot',
+                    file_size_bytes: 0,
+                    metadata: {},
+                },
+                {
+                    id: '33333333-2222-3333-4444-555555555555',
+                    type: 'VIDEO',
+                    source: 'YOUTUBE',
+                    status: 'PROCESSING',
+                    original_url: 'https://youtube.com/watch?v=abc',
+                    media_url: 'http://127.0.0.1:59000/wahb-local/content/33333333-2222-3333-4444-555555555555/processed.mp4',
+                    storage_state: 'hot',
+                    file_size_bytes: 1_000,
+                    metadata: {},
+                },
+                {
+                    id: '44444444-2222-3333-4444-555555555555',
+                    type: 'VIDEO',
+                    source: 'YOUTUBE',
+                    status: 'READY',
+                    original_url: 'https://youtube.com/watch?v=def',
+                    media_url: 'http://127.0.0.1:59000/wahb-local/content/44444444-2222-3333-4444-555555555555/processed.mp4',
+                    storage_state: 'missing',
+                    file_size_bytes: 0,
+                    metadata: {},
+                },
+                {
+                    id: '55555555-2222-3333-4444-555555555555',
+                    type: 'PODCAST',
+                    source: 'PODCAST',
+                    status: 'READY',
+                    original_url: 'https://example.com/ep5.mp3',
+                    media_url: 'https://external-host.example/ep5.mp3',
+                    thumbnail_url: 'http://127.0.0.1:59000/wahb-local/content/55555555-2222-3333-4444-555555555555/thumbnail.jpg',
+                    storage_state: 'hot',
+                    file_size_bytes: 20_000,
+                    metadata: {},
+                },
+            ],
+            total: 5,
+            page: 1,
+            limit: 500,
+        });
+
+        const result = await reconcileStorage();
+
+        expect(result.scannedObjectCount).toBe(0);
+        expect(result.missingItemCount).toBe(2);
+        expect(result.missingCount).toBe(4);
+        const pod = result.missingItems.find(i => i.content_item_id === '11111111-2222-3333-4444-555555555555');
+        expect(pod).toMatchObject({
+            missing_media: true,
+            missing_thumbnail_only: false,
+            file_size_bytes: 5_000_000,
+        });
+        expect(pod?.missing_keys).toHaveLength(3);
+
+        const thumbOnly = result.missingItems.find(i => i.content_item_id === '55555555-2222-3333-4444-555555555555');
+        expect(thumbOnly).toMatchObject({
+            missing_media: false,
+            missing_thumbnail_only: true,
+        });
+    });
+
+    it('fails closed in listConfiguredTierInventories when cold storage is enabled but incomplete', async () => {
+        (config as Record<string, unknown>).coldStorageEnabled = true;
+        mocks.isColdTierConfigured.mockReturnValue(false);
+
+        await expect(listConfiguredTierInventories()).rejects.toThrow(/incomplete/i);
     });
 });

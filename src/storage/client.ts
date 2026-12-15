@@ -200,12 +200,15 @@ export function getPublicUrl(
   return `${publicUrl.replace(/\/$/, "")}/${key}`;
 }
 
-function isMissingObjectError(error: unknown): boolean {
+export function isMissingObjectError(error: unknown): boolean {
   const err = error as {
     name?: string;
     code?: string;
     $metadata?: { httpStatusCode?: number };
   };
+  if (err?.name === "NoSuchBucket" || err?.code === "NoSuchBucket") {
+    return false;
+  }
   return (
     err?.$metadata?.httpStatusCode === 404 ||
     err?.name === "NotFound" ||

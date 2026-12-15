@@ -2,7 +2,16 @@ import type { DiscoveryProfileInput } from '../../queues/schemas.js';
 
 export type { DiscoveryProfileInput };
 
-export type DiscoveryVia = 'tavily' | 'crawl' | 'itunes' | 'youtube-search' | 'youtube-import';
+export type DiscoveryVia =
+    | 'tavily'
+    | 'crawl'
+    | 'itunes'
+    | 'youtube-search'
+    | 'youtube-import'
+    | 'monid-search'
+    | 'spotify'
+    | 'reddit-graph'
+    | 'short-form-bridge';
 
 export interface SiteCandidate {
     siteUrl: string;
@@ -33,11 +42,19 @@ export interface FeedHealth {
     // search / a pasted podcast lockup) — drives the card's "Podcast" badge.
     is_podcast?: boolean;
     episode_count?: number;
+    // Plan 02 outlier momentum & cross-platform acquirability signals.
+    outlier_hit_rate?: number;
+    breakout_ratio?: number;
+    outlier_sample_size?: number;
+    channel_median_views?: number;
+    playback_acquirable?: boolean;
+    spotify_show_id?: string;
+    bridge_provenance?: Record<string, unknown>;
 }
 
 export interface SuggestionCandidate {
     name: string;
-    type: 'RSS' | 'PODCAST' | 'YOUTUBE';
+    type: 'RSS' | 'PODCAST' | 'YOUTUBE' | 'REDDIT';
     feedUrl: string;
     siteUrl?: string;
     imageUrl?: string;
@@ -47,4 +64,8 @@ export interface SuggestionCandidate {
     health: FeedHealth;
     sampleItems: SampleItem[];
     discoveredVia: DiscoveryVia;
+    outlierHitRate?: number;
+    breakoutRatio?: number;
+    outlierSampleSize?: number;
+    bridgeProvenance?: Record<string, unknown>;
 }

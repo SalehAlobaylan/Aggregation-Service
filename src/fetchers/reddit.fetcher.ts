@@ -3,9 +3,17 @@ import { sourceProviderFetch as fetch } from '../services/source-provider-io.js'
  * Reddit API Fetcher
  * Fetches posts/comments from subreddits with OAuth authentication
  */
+import { config as appConfig } from '../config/index.js';
 import { logger } from '../observability/logger.js';
 import { rateLimiter } from '../services/rate-limiter.js';
 import { getRedisConnection } from '../queues/redis.js';
+import {
+    executeCapability,
+    executeMonidRun,
+    normalizeRedditPostsToRawItems,
+    type RedditPostsOutput,
+    type RedditSubredditInput,
+} from '../providers/index.js';
 import type { Fetcher, FetchResult, RawFetchedItem, SourceConfig, RedditSourceConfig } from './types.js';
 
 const REDDIT_API_BASE = 'https://oauth.reddit.com';
@@ -139,12 +147,126 @@ async function fetchParentContext(
     return undefined;
 }
 
+function deriveSubredditFromUrl(url?: string): string {
+    if (!url) return '';
+    const trimmed = url.trim();
+    const match = trimmed.match(/(?:reddit\.com\/r\/|^\/?r\/)([A-Za-z0-9_]+)/i);
+    if (match?.[1]) return match[1];
+    if (/^[A-Za-z0-9_]{2,50}$/.test(trimmed)) return trimmed;
+    return '';
+}
+
+const REDDIT_POST_THUMB_CACHE_PREFIX = 'reddit:post-thumb:v1:';
+const REDDIT_POST_THUMB_TTL_SEC = 6 * 60 * 60; // 6 hours
+const MAX_THUMB_HYDRATE_PER_FETCH = 5;
+
+/**
+ * Best-effort, fail-open thumbnail hydration for top Reddit posts via Monid's
+ * free `/free/reddit/post` endpoint ($0.00). Cached in Redis for 6h so repeat
+ * fetches never re-hit upstream. Errors are swallowed cleanly.
+ */
+export async function hydrateRedditPostThumbnails(
+    items: RawFetchedItem[],
+    signal?: AbortSignal,
+    transport: typeof executeMonidRun = executeMonidRun,
+): Promise<void> {
+    if (!appConfig.monidApiKey && transport === executeMonidRun) {
+        return;
+    }
+    const candidates = items
+        .filter((it) => !it.thumbnailUrl && typeof it.url === 'string' && it.url.includes('/comments/'))
+        .sort((a, b) => (b.engagement?.score ?? 0) - (a.engagement?.score ?? 0))
+        .slice(0, MAX_THUMB_HYDRATE_PER_FETCH);
+
+    if (candidates.length === 0) return;
+
+    let redis: ReturnType<typeof getRedisConnection> | null = null;
+    try {
+        redis = getRedisConnection();
+    } catch {
+        redis = null;
+    }
+
+    const hydrateOne = async (item: RawFetchedItem): Promise<void> => {
+        const cacheKey = `${REDDIT_POST_THUMB_CACHE_PREFIX}${item.externalId}`;
+        if (redis) {
+            try {
+                const cached = await redis.get(cacheKey);
+                if (cached) {
+                    if (cached !== 'none' && /^https?:\/\//i.test(cached)) {
+                        item.thumbnailUrl = cached;
+                    }
+                    return;
+                }
+            } catch {
+                // ignore Redis read error
+            }
+        }
+        try {
+            const resp = await transport(
+                {
+                    provider: 'sft',
+                    endpoint: '/free/reddit/post',
+                    body: { post: item.url },
+                    maxCost: 0,
+                    tag: 'wahb:default:reddit.post_thumb',
+                },
+                signal,
+                { timeoutMs: 8000 },
+            );
+            const body = resp.body as Record<string, unknown> | null;
+            const out = (body?.output && typeof body.output === 'object' ? body.output : body) as Record<string, unknown> | null;
+            const thumb = typeof out?.thumbnailUrl === 'string' ? out.thumbnailUrl.trim() : '';
+            if (thumb && /^https?:\/\//i.test(thumb)) {
+                item.thumbnailUrl = thumb;
+                if (redis) {
+                    await redis.setex(cacheKey, REDDIT_POST_THUMB_TTL_SEC, thumb).catch(() => {});
+                }
+            } else if (redis) {
+                await redis.setex(cacheKey, REDDIT_POST_THUMB_TTL_SEC, 'none').catch(() => {});
+            }
+        } catch {
+            // Fail-open: never block or fail subreddit ingestion on thumbnail lookup
+        }
+    };
+
+    // Bounded concurrency of 2
+    for (let i = 0; i < candidates.length; i += 2) {
+        await Promise.all(candidates.slice(i, i + 2).map(hydrateOne));
+    }
+}
+
 export const redditFetcher: Fetcher = {
     sourceType: 'REDDIT',
 
-    async fetch(config: SourceConfig, cursor?: string): Promise<FetchResult> {
+    async fetch(config: SourceConfig, cursor?: string, signal?: AbortSignal): Promise<FetchResult> {
         const redditConfig = config as RedditSourceConfig;
-        const { subreddit, sortBy = 'hot', minScore = 10, limit = 25 } = redditConfig.settings;
+        const settings = redditConfig.settings ?? ({} as RedditSourceConfig['settings']);
+        const rawSub = (settings.subreddit ?? '').trim().replace(/^\/?r\//i, '');
+        const subreddit = rawSub || deriveSubredditFromUrl(config.url);
+        const sortBy = settings.sortBy ?? settings.sort ?? 'hot';
+        const minScore = settings.minScore ?? settings.min_score ?? 10;
+        const limit = settings.limit ?? 25;
+        const rawMode = settings.pull_mode ?? settings.mode ?? 'auto';
+        const mode: 'auto' | 'oauth' | 'monid' =
+            rawMode === 'official' || rawMode === 'oauth'
+                ? 'oauth'
+                : rawMode === 'monid'
+                  ? 'monid'
+                  : 'auto';
+
+        if (!subreddit) {
+            return {
+                items: [],
+                hasMore: false,
+                metadata: {
+                    totalFetched: 0,
+                    skipped: 0,
+                    errors: 1,
+                    reason: 'Subreddit name or Reddit URL (e.g. https://www.reddit.com/r/podcasts) is required.',
+                },
+            };
+        }
 
         const items: RawFetchedItem[] = [];
         let skipped = 0;
@@ -158,6 +280,54 @@ export const redditFetcher: Fetcher = {
                 hasMore: false,
                 metadata: { totalFetched: 0, skipped: 0, errors: 0, unavailable: true, reason: 'rate_limited' },
             };
+        }
+
+        const hasOAuth = Boolean(process.env['REDDIT_CLIENT_ID'] && process.env['REDDIT_CLIENT_SECRET']);
+        if (mode === 'monid' || (mode === 'auto' && !hasOAuth)) {
+            const env = await executeCapability<RedditSubredditInput, RedditPostsOutput>({
+                capability: 'reddit.subreddit_posts',
+                input: { subreddit, sortBy, limit, cursor },
+                triggerSource: 'reddit_fetcher',
+                signal,
+            });
+            if (env.status === 'ok' && env.payload) {
+                const normalized = normalizeRedditPostsToRawItems(env.payload, subreddit, minScore, env);
+                await hydrateRedditPostThumbnails(normalized.items, signal);
+                return {
+                    items: normalized.items,
+                    cursor: env.payload.next_cursor ?? undefined,
+                    hasMore: Boolean(env.payload.next_cursor),
+                    metadata: { totalFetched: normalized.items.length, skipped: normalized.skipped, errors: 0 },
+                };
+            }
+            if (env.status === 'empty') {
+                return {
+                    items: [],
+                    hasMore: false,
+                    metadata: { totalFetched: 0, skipped: 0, errors: 0, reason: 'No matching Reddit posts returned.' },
+                };
+            }
+            if (mode === 'monid' || !hasOAuth) {
+                let reason = `Monid Reddit pull failed (${env.status}: ${env.error_code ?? 'unknown'}).`;
+                if (env.error_code === 'HTTP_404') {
+                    reason = `Subreddit r/${subreddit} was not found or is private on Reddit (Monid HTTP 404). Check the exact subreddit name (e.g. r/artificial, r/LocalLLaMA, r/MachineLearning, r/technology).`;
+                } else if (env.error_code === 'MONID_API_KEY_NOT_CONFIGURED') {
+                    reason = 'Monid API key is not configured for Reddit pulling.';
+                } else if (env.error_code === 'NO_ELIGIBLE_ADAPTER') {
+                    reason = 'Monid Tier 1 Free is disabled for reddit.subreddit_posts in External Data policy.';
+                }
+                return {
+                    items: [],
+                    hasMore: false,
+                    metadata: {
+                        totalFetched: 0,
+                        skipped: 0,
+                        errors: 1,
+                        unavailable: env.status === 'budget_blocked' || env.status === 'rate_limited',
+                        reason,
+                    },
+                };
+            }
         }
 
         try {

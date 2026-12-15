@@ -9,6 +9,7 @@
 import { config } from '../../config/index.js';
 import { logger } from '../../observability/logger.js';
 import { itunesSearch } from '../itunes-search.js';
+import { executeCapability } from '../../providers/index.js';
 import type { DiscoveryProfileInput, DiscoveryVia, SiteCandidate } from './types.js';
 
 export interface SourceSearchProvider {
@@ -117,14 +118,59 @@ function catalogCandidates(): SiteCandidate[] {
 }
 
 /**
- * Hybrid: Tavily open-web search (when keyed) MERGED with the curated Arabic
- * catalog. The catalog guarantees high-quality on-topic Arabic feeds are always
- * in the candidate pool; per-profile relevance scoring (CMS) ranks everything.
+ * MeshSearchProvider — routes open-web news discovery through Plan 01's
+ * `news.web_search` capability mesh (TinyFish free → Litescrape Google News
+ * $0.00015 → Search1API $0.00050). Gracefully returns [] when unconfigured/off.
  */
-class HybridSearchProvider implements SourceSearchProvider {
-    readonly via: 'tavily' | 'crawl';
-    constructor(private readonly tavily?: TavilySearchProvider) {
-        this.via = tavily ? 'tavily' : 'crawl';
+export class MeshSearchProvider implements SourceSearchProvider {
+    readonly via = 'monid-search' as const;
+
+    async search(profile: DiscoveryProfileInput): Promise<SiteCandidate[]> {
+        const out: SiteCandidate[] = [];
+        const seen = new Set<string>();
+        const lang = isArabic(profile) ? 'ar' : 'en';
+        for (const query of buildQueries(profile)) {
+            try {
+                const env = await executeCapability<
+                    { query: string; maxResults: number; language?: string },
+                    { results: { url: string; title?: string | null }[] }
+                >({
+                    capability: 'news.web_search',
+                    input: { query, maxResults: 10, language: lang },
+                    triggerSource: 'feeds_finding_search',
+                });
+                if (env.status !== 'ok' || !env.payload) continue;
+                for (const r of env.payload.results) {
+                    try {
+                        const origin = new URL(r.url).origin;
+                        if (seen.has(origin)) continue;
+                        seen.add(origin);
+                        out.push({ siteUrl: origin, title: r.title ?? undefined, via: 'monid-search' });
+                    } catch {
+                        // skip malformed result URL
+                    }
+                }
+            } catch (error) {
+                logger.warn('Mesh news search query error', { query, error: error instanceof Error ? error.message : String(error) });
+            }
+        }
+        return out;
+    }
+}
+
+/**
+ * Hybrid: Plan 01 Mesh search (when enabled) + Tavily open-web search (when keyed)
+ * MERGED with the curated Arabic catalog. The catalog guarantees high-quality
+ * on-topic Arabic feeds are always in the candidate pool; per-profile semantic
+ * relevance scoring (CMS) ranks everything.
+ */
+export class HybridSearchProvider implements SourceSearchProvider {
+    readonly via: 'tavily' | 'crawl' | 'monid-search';
+    constructor(
+        private readonly tavily?: TavilySearchProvider,
+        private readonly mesh?: SourceSearchProvider,
+    ) {
+        this.via = mesh ? 'monid-search' : tavily ? 'tavily' : 'crawl';
     }
     async search(profile: DiscoveryProfileInput): Promise<SiteCandidate[]> {
         const out: SiteCandidate[] = [];
@@ -132,6 +178,13 @@ class HybridSearchProvider implements SourceSearchProvider {
         const add = (c: SiteCandidate) => {
             if (!seen.has(c.siteUrl)) { seen.add(c.siteUrl); out.push(c); }
         };
+        if (this.mesh) {
+            try {
+                for (const c of await this.mesh.search(profile)) add(c);
+            } catch (error) {
+                logger.warn('Mesh search failed; continuing with Tavily/catalog', { error: error instanceof Error ? error.message : String(error) });
+            }
+        }
         if (this.tavily) {
             try {
                 for (const c of await this.tavily.search(profile)) add(c);
@@ -180,11 +233,12 @@ export function getSearchProvider(profile: DiscoveryProfileInput): SourceSearchP
     if ((profile.category ?? 'news') === 'media') {
         return new ItunesSearchProvider();
     }
-    // 'crawl' forces catalog-only; 'tavily'/'auto'/unset use Tavily when keyed.
-    const wantTavily = profile.searchProvider !== 'crawl';
-    const tavily = wantTavily && config.tavilyApiKey ? new TavilySearchProvider(config.tavilyApiKey) : undefined;
-    if (wantTavily && !tavily) {
-        logger.warn('TAVILY_API_KEY not set — discovery using curated catalog only');
+    // 'crawl' forces catalog-only; 'tavily'/'auto'/unset use Mesh + Tavily when configured.
+    const wantWeb = profile.searchProvider !== 'crawl';
+    const mesh = wantWeb && config.monidApiKey ? new MeshSearchProvider() : undefined;
+    const tavily = wantWeb && config.tavilyApiKey ? new TavilySearchProvider(config.tavilyApiKey) : undefined;
+    if (wantWeb && !tavily && !mesh) {
+        logger.warn('TAVILY_API_KEY and MONID_API_KEY not set — discovery using curated catalog only');
     }
-    return new HybridSearchProvider(tavily);
+    return new HybridSearchProvider(tavily, mesh);
 }

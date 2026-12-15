@@ -8,6 +8,17 @@ import { rateLimiter } from '../services/rate-limiter.js';
 import { getRedisConnection } from '../queues/redis.js';
 import type { Fetcher, FetchResult, RawFetchedItem, SourceConfig, YouTubeSourceConfig } from './types.js';
 import { configuredMaximumDurationSec, configuredMinimumDurationSec, configuredResultLimit } from '../services/pods-admission.js';
+import {
+    executeCapability,
+    normalizeYouTubeVideosToRawItems,
+    type YouTubeChannelVideosInput,
+    type YouTubeChannelVideosOutput,
+} from '../providers/index.js';
+import {
+    classifyComparableFormat,
+    computeChannelOutlierMetrics,
+    selectHybridInitialBackfill,
+} from '../services/discovery/outlier-metrics.js';
 
 const YOUTUBE_API_BASE = 'https://www.googleapis.com/youtube/v3';
 const QUOTA_KEY = 'youtube:quota:daily';
@@ -263,7 +274,11 @@ export const youtubeFetcher: Fetcher = {
         if (maxDurationSec !== undefined && maxDurationSec < minDurationSec) {
             throw new Error('YouTube duration settings are contradictory: maximum is below minimum');
         }
-        const candidateLimit = youtubeCandidateLimit(maxResults, minDurationSec, maxDurationSec);
+        const initialBackfillStrategy =
+            rawSettings['initial_backfill_strategy'] === 'hybrid_outlier' ? 'hybrid_outlier' : 'newest_only';
+        const isHybridInitial = initialBackfillStrategy === 'hybrid_outlier' && !cursor;
+        const baseCandidateLimit = youtubeCandidateLimit(maxResults, minDurationSec, maxDurationSec);
+        const candidateLimit = isHybridInitial ? Math.min(30, Math.max(baseCandidateLimit, 20)) : baseCandidateLimit;
 
         let { channelId, playlistId, searchQuery } = ytConfig.settings as {
             channelId?: string;
@@ -278,6 +293,49 @@ export const youtubeFetcher: Fetcher = {
         if (!rateCheck.allowed) {
             logger.warn('YouTube rate limit exceeded', { sourceId: config.id });
             throw new Error('YouTube source rate limit exceeded');
+        }
+
+        const pullMode = typeof rawSettings['pull_mode'] === 'string' ? rawSettings['pull_mode'] : undefined;
+        if (pullMode === 'monid') {
+            const directChannelId =
+                channelId ||
+                (typeof rawSettings['channel_id'] === 'string' ? rawSettings['channel_id'] : undefined) ||
+                config.url?.match(/UC[0-9A-Za-z_-]{22}/)?.[0];
+            if (directChannelId) {
+                const meshEnv = await executeCapability<YouTubeChannelVideosInput, YouTubeChannelVideosOutput>({
+                    capability: 'youtube.channel_videos',
+                    input: { channelId: directChannelId, limit: maxResults },
+                    triggerSource: 'youtube_fetcher_monid_override',
+                });
+                if (meshEnv.status === 'ok' && meshEnv.payload) {
+                    let meshItems = normalizeYouTubeVideosToRawItems(meshEnv.payload, directChannelId, meshEnv);
+                    if (maxAgeHours && maxAgeHours > 0) {
+                        const cutoffTime = new Date();
+                        cutoffTime.setHours(cutoffTime.getHours() - maxAgeHours);
+                        meshItems = meshItems.filter((item) => !item.publishedAt || new Date(item.publishedAt) >= cutoffTime);
+                    }
+                    if (maxResults > 0 && meshItems.length > maxResults) {
+                        meshItems = meshItems.slice(0, maxResults);
+                    }
+                    return {
+                        items: meshItems,
+                        cursor: undefined,
+                        hasMore: false,
+                        metadata: { totalFetched: meshItems.length, skipped: 0, errors: 0 },
+                    };
+                }
+                return {
+                    items: [],
+                    hasMore: false,
+                    metadata: {
+                        totalFetched: 0,
+                        skipped: 0,
+                        errors: 1,
+                        unavailable: meshEnv.status === 'budget_blocked' || meshEnv.status === 'rate_limited',
+                        reason: `YouTube Monid provider mesh unavailable (${meshEnv.status}: ${meshEnv.error_code ?? 'unknown'}).`,
+                    },
+                };
+            }
         }
 
         try {
@@ -476,7 +534,7 @@ export const youtubeFetcher: Fetcher = {
                 }
 
                 const videosUrl = new URL(`${YOUTUBE_API_BASE}/videos`);
-                videosUrl.searchParams.set('part', 'snippet,contentDetails');
+                videosUrl.searchParams.set('part', isHybridInitial ? 'snippet,contentDetails,statistics' : 'snippet,contentDetails');
                 videosUrl.searchParams.set('id', videoIds.join(','));
                 videosUrl.searchParams.set('key', apiKey);
 
@@ -486,6 +544,9 @@ export const youtubeFetcher: Fetcher = {
                 missingVideoDetails = Math.max(0, videoIds.length - (videosData.items?.length ?? 0));
 
                 for (const video of videosData.items || []) {
+                    const viewsNum = video.statistics?.viewCount ? Number(video.statistics.viewCount) : undefined;
+                    const likesNum = video.statistics?.likeCount ? Number(video.statistics.likeCount) : undefined;
+                    const commentsNum = video.statistics?.commentCount ? Number(video.statistics.commentCount) : undefined;
                     const item: RawFetchedItem = {
                         externalId: video.id,
                         sourceType: 'YOUTUBE',
@@ -497,6 +558,15 @@ export const youtubeFetcher: Fetcher = {
                         publishedAt: video.snippet.publishedAt,
                         thumbnailUrl: getBestThumbnail(video.snippet.thumbnails || {}),
                         duration: parseDuration(video.contentDetails?.duration),
+                        ...(viewsNum !== undefined || likesNum !== undefined || commentsNum !== undefined
+                            ? {
+                                  engagement: {
+                                      ...(viewsNum !== undefined && Number.isFinite(viewsNum) ? { views: viewsNum } : {}),
+                                      ...(likesNum !== undefined && Number.isFinite(likesNum) ? { likes: likesNum } : {}),
+                                      ...(commentsNum !== undefined && Number.isFinite(commentsNum) ? { comments: commentsNum } : {}),
+                                  },
+                              }
+                            : {}),
                         metadata: {
                             videoId: video.id,
                             channelId: video.snippet.channelId,
@@ -509,6 +579,36 @@ export const youtubeFetcher: Fetcher = {
                     };
 
                     items.push(item);
+                }
+
+                // Plan 03: attach same-format channel outlier telemetry onto metadata.upstream_signal
+                // so CMS persists media_upstream_signals during ingest (neutral when sample_size < 5).
+                if (items.length > 0) {
+                    const metrics = computeChannelOutlierMetrics(
+                        items.map((it) => ({
+                            id: it.externalId,
+                            views: Number(it.engagement?.views ?? 0),
+                            durationSec: it.duration ?? undefined,
+                            url: it.url,
+                            publishedAt: it.publishedAt,
+                        })),
+                        undefined,
+                    );
+                    for (const it of items) {
+                        const fmt = classifyComparableFormat({ durationSec: it.duration ?? undefined, url: it.url });
+                        const mult = metrics.multipliers.get(it.externalId) ?? null;
+                        const itemViews = it.engagement?.views ?? null;
+                        if (it.metadata) {
+                            it.metadata.upstream_signal = {
+                                comparable_format: fmt,
+                                sample_size: metrics.sampleSize,
+                                channel_median_views: metrics.channelMedianViews,
+                                item_views: itemViews,
+                                outlier_multiplier: mult,
+                                breakout_ratio: metrics.breakoutRatio,
+                            };
+                        }
+                    }
                 }
             }
 
@@ -557,8 +657,27 @@ export const youtubeFetcher: Fetcher = {
                 }
             }
 
-            // Apply maxResults limit
-            if (maxResults && maxResults > 0 && filteredItems.length > maxResults) {
+            // Apply hybrid initial backfill (2 newest + 3 top outliers) or maxResults cap
+            if (isHybridInitial && maxResults > 0 && filteredItems.length > 0) {
+                const picked = selectHybridInitialBackfill(
+                    filteredItems.map((it) => ({
+                        id: it.externalId,
+                        views: it.engagement?.views,
+                        durationSec: it.duration,
+                        url: it.url,
+                        publishedAt: it.publishedAt,
+                        raw: it,
+                    })),
+                    {
+                        maxResults,
+                        newestCount: getNumber(rawSettings, ['initial_newest_count']) ?? 2,
+                        outlierCount: getNumber(rawSettings, ['initial_outlier_count']) ?? 3,
+                        minSampleSize: getNumber(rawSettings, ['outlier_min_sample_size']) ?? 5,
+                        minMultiplier: getNumber(rawSettings, ['outlier_min_multiplier']) ?? 2.0,
+                    },
+                );
+                filteredItems = picked.map((p) => p.raw);
+            } else if (maxResults && maxResults > 0 && filteredItems.length > maxResults) {
                 filteredItems = filteredItems.slice(0, maxResults);
             }
 
@@ -582,6 +701,43 @@ export const youtubeFetcher: Fetcher = {
                 },
             };
         } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            const isKeyOrQuotaError =
+                msg.includes('YOUTUBE_API_KEY') || msg.includes('YouTube quota exceeded');
+            const fallbackChannelId =
+                channelId ||
+                config.url?.match(/UC[0-9A-Za-z_-]{22}/)?.[0];
+
+            if (isKeyOrQuotaError && fallbackChannelId) {
+                const meshEnv = await executeCapability<YouTubeChannelVideosInput, YouTubeChannelVideosOutput>({
+                    capability: 'youtube.channel_videos',
+                    input: { channelId: fallbackChannelId, limit: maxResults },
+                    triggerSource: 'youtube_fetcher_fallback',
+                });
+                if (meshEnv.status === 'ok' && meshEnv.payload) {
+                    let meshItems = normalizeYouTubeVideosToRawItems(meshEnv.payload, fallbackChannelId, meshEnv);
+                    if (maxAgeHours && maxAgeHours > 0) {
+                        const cutoffTime = new Date();
+                        cutoffTime.setHours(cutoffTime.getHours() - maxAgeHours);
+                        meshItems = meshItems.filter((item) => !item.publishedAt || new Date(item.publishedAt) >= cutoffTime);
+                    }
+                    if (maxResults > 0 && meshItems.length > maxResults) {
+                        meshItems = meshItems.slice(0, maxResults);
+                    }
+                    logger.info('YouTube videos fetched via provider mesh fallback', {
+                        sourceId: config.id,
+                        channelId: fallbackChannelId,
+                        adapterId: meshEnv.adapter_id,
+                        totalItems: meshItems.length,
+                    });
+                    return {
+                        items: meshItems,
+                        cursor: undefined,
+                        hasMore: false,
+                        metadata: { totalFetched: meshItems.length, skipped: 0, errors: 0 },
+                    };
+                }
+            }
             logger.error('Failed to fetch YouTube videos', error, { sourceId: config.id });
             throw error;
         }

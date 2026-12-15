@@ -24,6 +24,12 @@ import type {
     TelegramSourceConfig,
 } from './types.js';
 import { configuredMaximumDurationSec, configuredMinimumDurationSec, configuredResultLimit } from '../services/pods-admission.js';
+import {
+    executeCapability,
+    normalizeTelegramPostsToRawItems,
+    type TelegramChannelPostsInput,
+    type TelegramChannelPostsOutput,
+} from '../providers/index.js';
 
 const DEFAULT_MAX_RESULTS = 50;
 const DEFAULT_MIN_TEXT_LENGTH = 20;
@@ -54,7 +60,64 @@ export const telegramFetcher: Fetcher = {
         const telegramConfig = configInput as TelegramSourceConfig;
         const settings = parseTelegramSettings(telegramConfig);
 
+        const isTextOnly = settings.mediaTypes.length === 1 && settings.mediaTypes[0] === 'text';
+        const pullMode = telegramConfig.settings?.pull_mode;
+
+        if (pullMode === 'monid') {
+            const meshEnv = await executeCapability<TelegramChannelPostsInput, TelegramChannelPostsOutput>({
+                capability: 'telegram.channel_posts',
+                input: { channelUsername: settings.channelUsername, limit: settings.maxResults },
+                triggerSource: 'telegram_fetcher_monid_override',
+            });
+            if (meshEnv.status === 'ok' && meshEnv.payload) {
+                const normalized = normalizeTelegramPostsToRawItems(
+                    meshEnv.payload,
+                    settings.channelUsername,
+                    settings.minTextLength,
+                    meshEnv,
+                );
+                return {
+                    items: normalized.items,
+                    cursor: undefined,
+                    hasMore: false,
+                    metadata: { totalFetched: normalized.items.length, skipped: normalized.skipped, errors: 0 },
+                };
+            }
+            return {
+                items: [],
+                hasMore: false,
+                metadata: {
+                    totalFetched: 0,
+                    skipped: 0,
+                    errors: 1,
+                    unavailable: meshEnv.status === 'budget_blocked' || meshEnv.status === 'rate_limited',
+                    reason: `Telegram Monid provider mesh unavailable (${meshEnv.status}: ${meshEnv.error_code ?? 'unknown'}).`,
+                },
+            };
+        }
+
         if (!config.telegramApiId || !config.telegramApiHash || !config.telegramSessionString) {
+            if (isTextOnly && pullMode !== 'native') {
+                const meshEnv = await executeCapability<TelegramChannelPostsInput, TelegramChannelPostsOutput>({
+                    capability: 'telegram.channel_posts',
+                    input: { channelUsername: settings.channelUsername, limit: settings.maxResults },
+                    triggerSource: 'telegram_fetcher_fallback',
+                });
+                if (meshEnv.status === 'ok' && meshEnv.payload) {
+                    const normalized = normalizeTelegramPostsToRawItems(
+                        meshEnv.payload,
+                        settings.channelUsername,
+                        settings.minTextLength,
+                        meshEnv,
+                    );
+                    return {
+                        items: normalized.items,
+                        cursor: undefined,
+                        hasMore: false,
+                        metadata: { totalFetched: normalized.items.length, skipped: normalized.skipped, errors: 0 },
+                    };
+                }
+            }
             throw new Error('Telegram is not configured. TELEGRAM_API_ID, TELEGRAM_API_HASH, and TELEGRAM_SESSION_STRING are required');
         }
 
@@ -226,6 +289,33 @@ export const telegramFetcher: Fetcher = {
         } catch (error) {
             const details = classifyTelegramError(error);
             if (details.transient) {
+                if (isTextOnly) {
+                    const meshEnv = await executeCapability<TelegramChannelPostsInput, TelegramChannelPostsOutput>({
+                        capability: 'telegram.channel_posts',
+                        input: { channelUsername: settings.channelUsername, limit: settings.maxResults },
+                        triggerSource: 'telegram_fetcher_fallback',
+                    });
+                    if (meshEnv.status === 'ok' && meshEnv.payload) {
+                        const normalized = normalizeTelegramPostsToRawItems(
+                            meshEnv.payload,
+                            settings.channelUsername,
+                            settings.minTextLength,
+                            meshEnv,
+                        );
+                        logger.info('Telegram text posts fetched via provider mesh fallback', {
+                            sourceId: configInput.id,
+                            channelUsername: settings.channelUsername,
+                            adapterId: meshEnv.adapter_id,
+                            totalFetched: normalized.items.length,
+                        });
+                        return {
+                            items: normalized.items,
+                            cursor: undefined,
+                            hasMore: false,
+                            metadata: { totalFetched: normalized.items.length, skipped: normalized.skipped, errors: 0 },
+                        };
+                    }
+                }
                 logger.warn('Telegram fetch failed transiently and will be retried', {
                     sourceId: configInput.id,
                     channelUsername: settings.channelUsername,

@@ -7,6 +7,7 @@
  *   - the manual `/admin/storage/sweep` endpoint
  */
 import { cmsClient } from '../cms/client.js';
+import { config } from '../config/index.js';
 import {
     deleteContentObjects,
     computeStorageUsage,
@@ -14,6 +15,7 @@ import {
     moveObjectBetweenTiers,
     isColdTierConfigured,
     artifactFamilyForKey,
+    type StorageTier,
 } from '../storage/client.js';
 import { logger } from '../observability/logger.js';
 import type { StoragePolicy, MoveToColdItem } from '../cms/types.js';
@@ -607,45 +609,193 @@ function buildReencodeJobId(
     ].join('-');
 }
 
+export interface TierInventorySnapshot {
+    tier: StorageTier;
+    bucket: string;
+    public_url: string;
+    object_count: number;
+    used_bytes: number;
+    keys: string[];
+}
+
+export interface StorageInventorySnapshot {
+    complete: boolean;
+    tiers: TierInventorySnapshot[];
+    scanned_object_count: number;
+    cold_enabled: boolean;
+}
+
+export interface ReconcileMissingItem {
+    content_item_id: string;
+    type: string;
+    status: string;
+    missing_keys: string[];
+    missing_media: boolean;
+    missing_thumbnail_only: boolean;
+    file_size_bytes: number;
+}
+
+const RENDITION_URL_KEYS = new Set([
+    'url',
+    'playback_url',
+    'fallback_playback_url',
+    'master_url',
+    'progressive_url',
+    'manifest_url',
+]);
+
+const SKIPPED_RECONCILE_STORAGE_STATES = new Set([
+    'missing',
+    'recoverable_deleted',
+    'unrecoverable',
+]);
+
+export function extractStorageRefFromUrl(
+    url: string | null | undefined,
+    tiers: Array<{ tier: StorageTier; publicUrl: string }>
+): { tier: StorageTier; key: string } | null {
+    if (!url) return null;
+    const trimmed = url.trim();
+    if (!trimmed) return null;
+    const withoutFragment = trimmed.split('#')[0] ?? '';
+    const clean = (withoutFragment.split('?')[0] ?? '').trim();
+    if (!clean) return null;
+
+    for (const entry of tiers) {
+        const prefix = entry.publicUrl.trim().replace(/\/+$/, '');
+        if (!prefix) continue;
+        if (!clean.startsWith(`${prefix}/`)) continue;
+        const rawRemainder = clean.slice(prefix.length + 1);
+        let decoded = rawRemainder;
+        try {
+            decoded = decodeURIComponent(rawRemainder);
+        } catch {
+            decoded = rawRemainder;
+        }
+        const key = decoded.replace(/^\/+/, '');
+        if (key) {
+            return { tier: entry.tier, key };
+        }
+    }
+    return null;
+}
+
+export function extractRenditionUrls(mediaRenditions: unknown): string[] {
+    const out: string[] = [];
+    const visit = (node: unknown): void => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) {
+            for (const item of node) visit(item);
+            return;
+        }
+        for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+            if (typeof v === 'string' && RENDITION_URL_KEYS.has(k)) {
+                const trimmed = v.trim();
+                if (trimmed) out.push(trimmed);
+            } else if (v && typeof v === 'object') {
+                visit(v);
+            }
+        }
+    };
+    visit(mediaRenditions);
+    return out;
+}
+
+export async function listConfiguredTierInventories(): Promise<StorageInventorySnapshot> {
+    if (config.coldStorageEnabled && !isColdTierConfigured()) {
+        throw new Error('Cold storage is enabled but incomplete; refusing partial inventory');
+    }
+    const coldEnabled = isColdTierConfigured();
+    const tiersToScan: Array<{ tier: StorageTier; bucket: string; publicUrl: string }> = [
+        {
+            tier: 'primary',
+            bucket: config.storageBucket,
+            publicUrl: config.storagePublicUrl,
+        },
+    ];
+    if (coldEnabled) {
+        tiersToScan.push({
+            tier: 'cold',
+            bucket: config.coldStorageBucket ?? '',
+            publicUrl: config.coldStoragePublicUrl ?? '',
+        });
+    }
+
+    const tiers: TierInventorySnapshot[] = [];
+    let scannedObjectCount = 0;
+
+    for (const entry of tiersToScan) {
+        const keys: string[] = [];
+        let usedBytes = 0;
+        for await (const page of listAllObjects(undefined, entry.tier)) {
+            for (const obj of page) {
+                if (!obj.Key) continue;
+                keys.push(obj.Key);
+                usedBytes += obj.Size ?? 0;
+            }
+        }
+        scannedObjectCount += keys.length;
+        tiers.push({
+            tier: entry.tier,
+            bucket: entry.bucket,
+            public_url: entry.publicUrl,
+            object_count: keys.length,
+            used_bytes: usedBytes,
+            keys,
+        });
+    }
+
+    return {
+        complete: true,
+        tiers,
+        scanned_object_count: scannedObjectCount,
+        cold_enabled: coldEnabled,
+    };
+}
+
 /**
  * Reconcile S3 against CMS: report orphan keys (in S3, not referenced) and
- * missing objects (DB has media_url, S3 doesn't).
+ * missing objects (DB references storage-hosted URLs absent from S3).
  */
-export async function reconcileStorage(): Promise<{
+export async function reconcileStorage(options?: { tenantId?: string }): Promise<{
     orphanKeys: string[];
     missingObjects: string[];
     orphanCount: number;
     missingCount: number;
+    missingItems: ReconcileMissingItem[];
+    missingItemCount: number;
     scannedObjectCount: number;
     scannedCmsItemCount: number;
     partial: boolean;
     truncatedReason?: string;
 }> {
-    // 1) Build a complete, paginated inventory. This endpoint is diagnostic;
-    // partial reconciliation hides the exact historic prefixes operators need
-    // to classify before any cleanup decision.
-    const s3Keys = new Set<string>();
+    // 1) Build a complete, paginated inventory across all configured tiers.
+    const inventory = await listConfiguredTierInventories();
+    const liveKeysByTier = new Map<StorageTier, Set<string>>();
+    const allTierKeys: Array<{ tier: StorageTier; key: string }> = [];
     const keysByContentId = new Map<string, Set<string>>();
     const processedByContentId = new Set<string>();
-    for await (const page of listAllObjects()) {
-        for (const obj of page) {
-            if (!obj.Key) continue;
-            s3Keys.add(obj.Key);
-            const parsed = parseContentObjectKey(obj.Key);
+
+    for (const tierSnap of inventory.tiers) {
+        const set = new Set<string>();
+        for (const key of tierSnap.keys) {
+            set.add(key);
+            allTierKeys.push({ tier: tierSnap.tier, key });
+            const parsed = parseContentObjectKey(key);
             if (parsed) {
+                const formatted = tierSnap.tier === 'cold' ? `cold:${key}` : key;
                 const keys = keysByContentId.get(parsed.contentId) ?? new Set<string>();
-                keys.add(obj.Key);
+                keys.add(formatted);
                 keysByContentId.set(parsed.contentId, keys);
                 if (parsed.artifact === 'processed') {
                     processedByContentId.add(parsed.contentId);
                 }
             }
         }
+        liveKeysByTier.set(tierSnap.tier, set);
     }
 
-    // 2) Resolve the CMS rows that correspond to observed object IDs. This is
-    // intentionally indexed by id; the previous nested key-per-item scan made
-    // reconcile slow enough to trip the Console proxy timeout.
+    // 2) Resolve the CMS rows that correspond to observed object IDs.
     const cmsIdsWithObjects = new Set<string>();
     const resolvedObjectIds = new Set<string>();
     const objectIds = Array.from(keysByContentId.keys());
@@ -659,17 +809,22 @@ export async function reconcileStorage(): Promise<{
         }
     }
 
-    // 3) Walk all CMS pages to report expected processed artifacts that are
-    // missing. The object inventory above remains the source of truth for
-    // physical prefix presence.
+    // 3) Walk CMS pages to detect missing storage-hosted media/thumbnail objects.
+    const tierMatchers = inventory.tiers.map(t => ({ tier: t.tier, publicUrl: t.public_url }));
     const expectedKeys = new Set<string>();
-    const missing: string[] = [];
+    const missingSet = new Set<string>();
+    const missingObjects: string[] = [];
+    const missingItems: ReconcileMissingItem[] = [];
 
     let page = 1;
     const limit = 500;
     let scannedCmsItemCount = 0;
     while (true) {
-        const list = await cmsClient.listContentItems({ page, limit });
+        const list = await cmsClient.listContentItems({
+            page,
+            limit,
+            tenant_id: options?.tenantId,
+        });
         if (!list.data || list.data.length === 0) break;
 
         for (const item of list.data) {
@@ -678,8 +833,78 @@ export async function reconcileStorage(): Promise<{
             if (keys) {
                 keys.forEach(key => expectedKeys.add(key));
             }
-            if (item.metadata && (item.metadata as Record<string, unknown>)['expects_processed'] && !processedByContentId.has(item.id)) {
-                missing.push(`content/${item.id}/processed.*`);
+            if (
+                item.status === 'ARCHIVED' ||
+                item.status === 'PENDING' ||
+                item.status === 'PROCESSING' ||
+                item.retired_payload_at ||
+                (item.storage_state && SKIPPED_RECONCILE_STORAGE_STATES.has(item.storage_state))
+            ) {
+                continue;
+            }
+
+            const mediaUrls: Array<string | null | undefined> = [
+                item.media_url,
+                item.playback_url,
+                item.fallback_playback_url,
+                ...extractRenditionUrls(item.media_renditions),
+            ];
+            const itemMissingKeys = new Set<string>();
+            let extractedAnyRef = false;
+            let missingMedia = false;
+            let missingThumbnail = false;
+
+            for (const url of mediaUrls) {
+                const ref = extractStorageRefFromUrl(url, tierMatchers);
+                if (!ref) continue;
+                extractedAnyRef = true;
+                const live = liveKeysByTier.get(ref.tier);
+                if (!live || !live.has(ref.key)) {
+                    const formatted = ref.tier === 'cold' ? `cold:${ref.key}` : ref.key;
+                    itemMissingKeys.add(formatted);
+                    missingMedia = true;
+                }
+            }
+
+            const thumbRef = extractStorageRefFromUrl(item.thumbnail_url, tierMatchers);
+            if (thumbRef) {
+                extractedAnyRef = true;
+                const live = liveKeysByTier.get(thumbRef.tier);
+                if (!live || !live.has(thumbRef.key)) {
+                    const formatted = thumbRef.tier === 'cold' ? `cold:${thumbRef.key}` : thumbRef.key;
+                    itemMissingKeys.add(formatted);
+                    missingThumbnail = true;
+                }
+            }
+
+            if (
+                !extractedAnyRef &&
+                item.metadata &&
+                (item.metadata as Record<string, unknown>)['expects_processed'] &&
+                !processedByContentId.has(item.id)
+            ) {
+                const legacyMissing = `content/${item.id}/processed.*`;
+                itemMissingKeys.add(legacyMissing);
+                missingMedia = true;
+            }
+
+            if (itemMissingKeys.size > 0) {
+                const sortedKeys = Array.from(itemMissingKeys).sort();
+                for (const key of sortedKeys) {
+                    if (!missingSet.has(key)) {
+                        missingSet.add(key);
+                        missingObjects.push(key);
+                    }
+                }
+                missingItems.push({
+                    content_item_id: item.id,
+                    type: item.type,
+                    status: item.status,
+                    missing_keys: sortedKeys,
+                    missing_media: missingMedia,
+                    missing_thumbnail_only: !missingMedia && missingThumbnail,
+                    file_size_bytes: item.file_size_bytes ?? 0,
+                });
             }
         }
         if (list.data.length < limit) break;
@@ -687,25 +912,28 @@ export async function reconcileStorage(): Promise<{
     }
 
     const orphanKeys: string[] = [];
-    for (const key of s3Keys) {
+    for (const { tier, key } of allTierKeys) {
+        const formatted = tier === 'cold' ? `cold:${key}` : key;
         const parsed = parseContentObjectKey(key);
         if (parsed) {
             if (resolvedObjectIds.has(parsed.contentId) && !cmsIdsWithObjects.has(parsed.contentId)) {
-                orphanKeys.push(key);
+                orphanKeys.push(formatted);
             }
             continue;
         }
-        if (!expectedKeys.has(key)) {
-            orphanKeys.push(key);
+        if (!expectedKeys.has(formatted)) {
+            orphanKeys.push(formatted);
         }
     }
 
     return {
         orphanKeys,
-        missingObjects: missing,
+        missingObjects,
         orphanCount: orphanKeys.length,
-        missingCount: missing.length,
-        scannedObjectCount: s3Keys.size,
+        missingCount: missingObjects.length,
+        missingItems,
+        missingItemCount: missingItems.length,
+        scannedObjectCount: inventory.scanned_object_count,
         scannedCmsItemCount,
         partial: false,
     };

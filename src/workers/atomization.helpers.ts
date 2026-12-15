@@ -175,6 +175,7 @@ export function normalizeGeneratedChapters(
   generated: GeneratedChapterPlan[],
   windows: ChapterWindowPayload[],
   input: AtomizationInputResponse,
+  commentAnchors: Array<{ timestamp_ms: number; like_weight: number; cluster_count: number; excerpt_clean: string }> = [],
 ): AtomizationChapter[] {
   const byIndex = new Map(windows.map((w) => [w.index, w]));
   const sorted = generated
@@ -215,6 +216,11 @@ export function normalizeGeneratedChapters(
       (boundedEndMs - startMs > hardMaxMs
         ? HARD_MAX_CHAPTER_REVIEW_REASON
         : null);
+    const localAnchors = commentAnchors.filter(
+      (a) => a.timestamp_ms >= startMs && a.timestamp_ms <= boundedEndMs,
+    );
+    const hasHookAudit =
+      chapter.hook_score != null || chapter.hook_type != null || chapter.hook_payoff_sec != null;
     return {
       title: chapter.title,
       summary: chapter.summary ?? null,
@@ -226,6 +232,13 @@ export function normalizeGeneratedChapters(
       standalone_score: chapter.standalone_score ?? chapter.confidence ?? 0.72,
       contains_sponsor_intro: chapter.contains_sponsor_or_intro ?? false,
       needs_review_reason: needsReview,
+      ...(chapter.hook_score != null ? { hook_score: chapter.hook_score } : {}),
+      ...(chapter.hook_type != null ? { hook_type: chapter.hook_type } : {}),
+      ...(chapter.hook_payoff_sec != null ? { hook_payoff_sec: chapter.hook_payoff_sec } : {}),
+      ...(localAnchors.length > 0
+        ? { comment_anchor_count: localAnchors.length, comment_anchors: localAnchors }
+        : {}),
+      ...(hasHookAudit ? { hook_audit_version: "v1" } : {}),
     };
   });
   const threshold =

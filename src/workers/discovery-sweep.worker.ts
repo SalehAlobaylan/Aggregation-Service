@@ -14,6 +14,7 @@ import { QUEUE_NAMES, type DiscoveryJob, type DiscoverySweepJob } from '../queue
 import { getQueue } from '../queues/index.js';
 import { cmsClient } from '../cms/client.js';
 import { logger } from '../observability/logger.js';
+import { createSocialPulseSweepProcessor } from './social-pulse-sweep.worker.js';
 
 const REPEATABLE_NAME = 'discovery-sweep-repeatable';
 
@@ -73,6 +74,21 @@ export const createDiscoverySweepWorker = () => createWorker({
             enqueued++;
         }
         jobLogger.info('Discovery sweep fanned out', { enabledProfiles: (profiles ?? []).length, enqueued });
+
+        // Plan 05: Opt-in Social Pulse & Comment Demand sweep (self-gates on CMS policy).
+        try {
+            const runPulseSweep = createSocialPulseSweepProcessor();
+            const pulseResult = await runPulseSweep({ tenantId: 'default' });
+            if (pulseResult.ran) {
+                jobLogger.info('Social pulse sweep completed', {
+                    clustersPosted: pulseResult.clustersPosted,
+                });
+            }
+        } catch (err) {
+            jobLogger.warn('Social pulse sweep skipped after non-fatal error', {
+                error: err instanceof Error ? err.message : String(err),
+            });
+        }
     },
 });
 

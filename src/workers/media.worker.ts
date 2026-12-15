@@ -53,6 +53,7 @@ import {
 } from "../services/quality.service.js";
 import { captionsToFullText } from "../media/captions.js";
 import { importYouTubeCaptionViaMedia } from "../ai/media-client.js";
+import { runYouTubePreScreen, type PreScreenCaptionArtifact } from "../services/media-prescreen.js";
 import { lookup as lookupMime } from "mime-types";
 import { aiPriorityForContentType } from "../services/ai-queue-priority.js";
 import { createLogger } from "../observability/logger.js";
@@ -422,6 +423,56 @@ export async function processMediaJob(
 
     let downloadResult;
     const isYouTube = isAllowedYouTubeUrl(sourceUrl);
+    let preScreenCaptionArtifact: PreScreenCaptionArtifact | undefined;
+
+    if (isYouTube) {
+      const meta = (contentItem.metadata ?? {}) as Record<string, unknown>;
+      const prescreenEnabled = Boolean(meta.prescreen_enabled);
+      if (prescreenEnabled) {
+        const preScreen = await runYouTubePreScreen({
+          contentItemId,
+          sourceUrl,
+          title: contentItem.title ?? undefined,
+          excerpt: contentItem.excerpt ?? undefined,
+          categories: Array.isArray(meta.categories) ? (meta.categories as string[]) : undefined,
+          durationSec: contentItem.duration_sec ?? undefined,
+          prescreenEnabled: true,
+          requireArabic: meta.content_language === "ar" || meta.language === "ar",
+          tenantId: contentItem.tenant_id ?? "default",
+        });
+        await cmsClient
+          .upsertMediaUpstreamSignal(
+            contentItemId,
+            {
+              prescreen_status: preScreen.status,
+              prescreen_reason: preScreen.reason,
+            },
+            job.id,
+            signal,
+          )
+          .catch(() => undefined);
+
+        if (!preScreen.proceedDownload) {
+          jobLogger.info("Pre-screen short-circuited unsuitable YouTube media before yt-dlp", {
+            contentItemId,
+            reason: preScreen.reason,
+            estimatedBytesAvoided: preScreen.estimatedBytesAvoided,
+          });
+          await cmsClient.updateStatus(
+            contentItemId,
+            {
+              status: "ARCHIVED",
+              failure_reason: preScreen.reason ?? "prescreen_unsuitable",
+              feed_visibility: "hidden",
+            },
+            job.id,
+            signal,
+          );
+          return;
+        }
+        preScreenCaptionArtifact = preScreen.captionArtifact;
+      }
+    }
 
     if (sourceType === "TELEGRAM") {
       if (!downloadRef) {
@@ -1526,6 +1577,31 @@ export async function processMediaJob(
           error: capErr instanceof Error ? capErr.message : "Unknown error",
         });
         throw capErr;
+      }
+    } else if (!job.data.contentStage && preScreenCaptionArtifact && preScreenCaptionArtifact.segments.length > 0) {
+      captionState = preScreenCaptionArtifact.source;
+      captionText = preScreenCaptionArtifact.fullText;
+      try {
+        await importYouTubeCaptionViaMedia({
+          contentItemId,
+          fullText: preScreenCaptionArtifact.fullText,
+          language: preScreenCaptionArtifact.language,
+          segments: preScreenCaptionArtifact.segments,
+          chapters: chapters && chapters.length > 0 ? chapters : undefined,
+          source: preScreenCaptionArtifact.source,
+          provider: preScreenCaptionArtifact.provider,
+          provenance: preScreenCaptionArtifact.provenance,
+        }, { requestId: job.id, signal });
+        jobLogger.info("Pre-screen caption transcript written via Media-Service", {
+          contentItemId,
+          provenance: preScreenCaptionArtifact.provenance,
+          segments: preScreenCaptionArtifact.segments.length,
+        });
+      } catch (capErr) {
+        jobLogger.warn("Pre-screen caption import failed; continuing to STT", {
+          contentItemId,
+          error: capErr instanceof Error ? capErr.message : "Unknown error",
+        });
       }
     }
 

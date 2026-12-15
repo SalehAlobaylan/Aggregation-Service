@@ -23,6 +23,9 @@ import {
 } from './twitter-graph.js';
 import { buildPodcastGraph } from './podcast-graph.js';
 import { buildYouTubeGraph } from './youtube-graph.js';
+import { buildRedditGraph } from './reddit-graph.js';
+import { buildSpotifyGraph } from './spotify-graph.js';
+import { buildShortFormBridgeGraph } from './short-form-bridge.js';
 
 const MAX_SOURCES_TO_CRAWL = 8;
 const MAX_CANDIDATES_TO_RESOLVE = 20;
@@ -66,6 +69,9 @@ export async function buildSourceGraph(recencyDays = 30): Promise<{ candidates: 
         podcast_discovery_enabled?: boolean;
         apple_related_enabled?: boolean;
         youtube_related_enabled?: boolean;
+        reddit_discovery_enabled?: boolean;
+        spotify_discovery_enabled?: boolean;
+        short_form_bridge_enabled?: boolean;
     } = {};
     try {
         cfg = await cmsClient.getDiscoveryConfig();
@@ -76,6 +82,9 @@ export async function buildSourceGraph(recencyDays = 30): Promise<{ candidates: 
     let xCandidates: Awaited<ReturnType<typeof buildTwitterGraph>>['candidates'] = [];
     let podCandidates: Awaited<ReturnType<typeof buildPodcastGraph>>['candidates'] = [];
     let ytCandidates: Awaited<ReturnType<typeof buildYouTubeGraph>>['candidates'] = [];
+    let rdCandidates: Awaited<ReturnType<typeof buildRedditGraph>>['redditCandidates'] = [];
+    let spCandidates: Awaited<ReturnType<typeof buildSpotifyGraph>>['candidates'] = [];
+    let bridgedCandidates: Awaited<ReturnType<typeof buildShortFormBridgeGraph>>['candidates'] = [];
     const pagerankSeeds = [...trustedHosts];
     if (cfg.telegram_discovery_enabled) {
         try {
@@ -162,6 +171,44 @@ export async function buildSourceGraph(recencyDays = 30): Promise<{ candidates: 
             }
         } catch (err) {
             logger.warn('Podcast discovery failed', { error: (err as Error).message });
+        }
+    }
+
+    // Plan 02: Reddit cross-link & subreddit authority contributor (gated).
+    if (cfg.reddit_discovery_enabled) {
+        try {
+            const rd = await buildRedditGraph();
+            rdCandidates = rd.redditCandidates;
+            for (const e of rd.edges) edges.push(e);
+            for (const rc of rdCandidates) pagerankSeeds.push(`rd:r/${rc.subreddit}`);
+        } catch (err) {
+            logger.warn('Reddit graph discovery failed', { error: (err as Error).message });
+        }
+    }
+
+    // Plan 02: Spotify podcast discovery contributor (gated).
+    if (cfg.spotify_discovery_enabled) {
+        try {
+            const feeds = await cmsClient
+                .getApprovedPodcastFeeds()
+                .catch(() => ({ data: [] as { feed_url: string }[] }));
+            const seedNames = (feeds.data ?? []).map((f) => f.feed_url).filter(Boolean);
+            const sp = await buildSpotifyGraph(seedNames.length > 0 ? seedNames : ['بودكاست عربي']);
+            spCandidates = sp.candidates;
+            for (const e of sp.edges) edges.push(e);
+        } catch (err) {
+            logger.warn('Spotify graph discovery failed', { error: (err as Error).message });
+        }
+    }
+
+    // Plan 02: Short-form → Long-form parent podcast bridge (gated; NEVER emits TikTok/IG sources).
+    if (cfg.short_form_bridge_enabled) {
+        try {
+            const br = await buildShortFormBridgeGraph();
+            bridgedCandidates = br.candidates;
+            for (const e of br.edges) edges.push(e);
+        } catch (err) {
+            logger.warn('Short-form bridge discovery failed', { error: (err as Error).message });
         }
     }
 
@@ -303,6 +350,62 @@ export async function buildSourceGraph(recencyDays = 30): Promise<{ candidates: 
             discovered_via: [pc.via],
             sample_titles: pc.sampleTitles,
             feed_health: pc.feedHealth,
+        });
+    }
+
+    for (const rc of rdCandidates) {
+        candidates.push({
+            domain: rc.subreddit,
+            kind: 'reddit',
+            canonical_key: `rd:r/${rc.subreddit}`,
+            resolved_feed_url: `https://www.reddit.com/r/${rc.subreddit}`,
+            feed_valid: true,
+            citation_count: 0,
+            cocitation_count: rc.cocitation,
+            authority_score: authority.get(`rd:r/${rc.subreddit}`) ?? 0,
+            trend: 'flat',
+            discovered_via: ['reddit-graph'],
+            sample_titles: rc.sampleTitles,
+            feed_health: rc.feedHealth,
+        });
+    }
+
+    for (const sc of spCandidates) {
+        candidates.push({
+            domain: sc.domain,
+            kind: 'podcast',
+            canonical_key: sc.canonicalKey,
+            resolved_feed_url: sc.feedUrl,
+            feed_valid: Boolean(sc.feedHealth.playback_acquirable),
+            citation_count: 0,
+            cocitation_count: sc.cocitation,
+            authority_score: authority.get(`pod:${sc.canonicalKey}`) ?? 0,
+            trend: 'flat',
+            discovered_via: [sc.via],
+            sample_titles: sc.sampleTitles,
+            feed_health: sc.feedHealth,
+        });
+    }
+
+    for (const bc of bridgedCandidates) {
+        candidates.push({
+            domain: bc.domain,
+            kind: bc.kind,
+            canonical_key: bc.canonicalKey,
+            resolved_feed_url: bc.feedUrl,
+            feed_valid: true,
+            citation_count: 0,
+            cocitation_count: 1,
+            authority_score: authority.get(bc.canonicalKey) ?? 0,
+            trend: 'rising',
+            discovered_via: ['short-form-bridge'],
+            sample_titles: bc.sampleTitles,
+            feed_health: {
+                items_count: bc.sampleTitles.length,
+                parse_ok: true,
+                last_item_at: null,
+                bridge_provenance: bc.bridgeProvenance,
+            },
         });
     }
 
