@@ -363,3 +363,146 @@ export async function embedImageViaMedia(
         writeBackError: result.write_back_error ?? null,
     };
 }
+
+const OCR_TIMEOUT_MS = 90_000;
+
+export interface OcrSlideInput {
+    index: number;
+    image_url: string;
+}
+
+export interface OcrSlidesRequest {
+    content_item_id?: string | null;
+    tenant_id?: string;
+    language_hints?: string[];
+    slides: OcrSlideInput[];
+}
+
+export interface OcrSlideResult {
+    index: number;
+    extracted_text: string;
+    confidence: number;
+    arabic_char_ratio: number;
+    contains_chart_or_table: boolean;
+    detected_numbers: string[];
+}
+
+export interface OcrSlidesResponse {
+    ocr_engine: string;
+    mean_confidence: number;
+    total_word_count: number;
+    slides: OcrSlideResult[];
+}
+
+export class MediaOcrRequestError extends Error {
+    constructor(
+        message: string,
+        readonly status: number,
+        readonly retryable: boolean,
+        readonly retryAfterSeconds?: number,
+    ) {
+        super(message);
+        this.name = 'MediaOcrRequestError';
+    }
+}
+
+export function isRetryableMediaOcrError(error: unknown): boolean {
+    return error instanceof MediaOcrRequestError && error.retryable;
+}
+
+async function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw signal.reason;
+    await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, ms);
+        signal?.addEventListener(
+            'abort',
+            () => {
+                clearTimeout(timer);
+                reject(signal.reason);
+            },
+            { once: true },
+        );
+    });
+}
+
+/**
+ * Run bounded Arabic + English slide OCR via Media-Service POST /v1/ocr/slides.
+ * Retries transient 429/503 bulkhead saturation with exponential backoff before
+ * throwing a retryable MediaOcrRequestError so callers can defer without losing work.
+ */
+export async function ocrSlidesViaMedia(
+    payload: OcrSlidesRequest,
+    opts: {
+        requestId?: string;
+        signal?: AbortSignal;
+        maxRetries?: number;
+        baseDelayMs?: number;
+    } = {},
+): Promise<OcrSlidesResponse> {
+    const maxRetries = Math.max(0, opts.maxRetries ?? 2);
+    const baseDelayMs = Math.max(10, opts.baseDelayMs ?? 400);
+
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        let response: Response;
+        try {
+            response = await fetch(`${baseUrl()}/v1/ocr/slides`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...authHeaders(),
+                    ...tracingHeaders(opts.requestId),
+                },
+                body: JSON.stringify({
+                    ...(payload.content_item_id ? { content_item_id: payload.content_item_id } : {}),
+                    tenant_id: payload.tenant_id ?? 'default',
+                    language_hints: payload.language_hints ?? ['ar', 'en'],
+                    slides: payload.slides,
+                }),
+                signal: requestSignal(opts.signal, OCR_TIMEOUT_MS),
+            });
+        } catch (error) {
+            if (opts.signal?.aborted) throw error;
+            lastError = new MediaOcrRequestError(
+                `Media /v1/ocr/slides request failed: ${error instanceof Error ? error.message : String(error)}`,
+                503,
+                true,
+            );
+            if (attempt < maxRetries) {
+                await sleepWithSignal(baseDelayMs * Math.pow(2, attempt), opts.signal);
+                continue;
+            }
+            throw lastError;
+        }
+
+        if (!response.ok) {
+            const errorText = await response.text().catch(() => '');
+            const retryAfterHeader = Number(response.headers?.get?.('retry-after'));
+            const retryAfterSeconds =
+                Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
+                    ? retryAfterHeader
+                    : undefined;
+            const retryable = response.status === 429 || response.status === 503 || response.status >= 500;
+            lastError = new MediaOcrRequestError(
+                `Media /v1/ocr/slides failed: ${response.status} ${response.statusText} - ${errorText}`,
+                response.status,
+                retryable,
+                retryAfterSeconds,
+            );
+            if (retryable && attempt < maxRetries) {
+                const delayMs = retryAfterSeconds
+                    ? Math.min(5_000, retryAfterSeconds * 1_000)
+                    : baseDelayMs * Math.pow(2, attempt);
+                await sleepWithSignal(delayMs, opts.signal);
+                continue;
+            }
+            throw lastError;
+        }
+
+        return (await response.json()) as OcrSlidesResponse;
+    }
+
+    throw lastError instanceof Error
+        ? lastError
+        : new MediaOcrRequestError('Media /v1/ocr/slides failed after retries', 503, true);
+}

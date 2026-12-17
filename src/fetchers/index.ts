@@ -13,6 +13,8 @@ import { itunesFetcher } from './itunes.fetcher.js';
 import { telegramFetcher } from './telegram.fetcher.js';
 import { redditFetcher } from './reddit.fetcher.js';
 import { twitterFetcher } from './twitter.fetcher.js';
+import { tiktokFetcher } from './tiktok.fetcher.js';
+import { instagramFetcher } from './instagram.fetcher.js';
 import { manualFetcher } from './manual.fetcher.js';
 import { websiteFetcher } from './website.fetcher.js';
 
@@ -26,6 +28,8 @@ const fetchers: Map<SourceType, Fetcher> = new Map([
     ['PODCAST_DISCOVERY', itunesFetcher],
     ['REDDIT', redditFetcher],
     ['TWITTER', twitterFetcher],
+    ['TIKTOK', tiktokFetcher],
+    ['INSTAGRAM', instagramFetcher],
     ['UPLOAD', manualFetcher],
     ['MANUAL', manualFetcher],
 ]);

@@ -11,7 +11,8 @@ export type DiscoveryVia =
     | 'monid-search'
     | 'spotify'
     | 'reddit-graph'
-    | 'short-form-bridge';
+    | 'short-form-bridge'
+    | 'short-form-radar';
 
 export interface SiteCandidate {
     siteUrl: string;
@@ -50,11 +51,21 @@ export interface FeedHealth {
     playback_acquirable?: boolean;
     spotify_show_id?: string;
     bridge_provenance?: Record<string, unknown>;
+    // Short-Form Creator Radar audit metadata.
+    worthiness_score?: number;
+    survival_yield?: number;
+    dominant_format?: string;
+    recommended_mode?: string;
+    topic_fit_score?: number;
+    audited_posts?: number;
+    surviving_posts?: number;
+    median_duration_sec?: number;
+    has_series_pattern?: boolean;
 }
 
 export interface SuggestionCandidate {
     name: string;
-    type: 'RSS' | 'PODCAST' | 'YOUTUBE' | 'REDDIT';
+    type: 'RSS' | 'PODCAST' | 'YOUTUBE' | 'REDDIT' | 'TIKTOK' | 'INSTAGRAM';
     feedUrl: string;
     siteUrl?: string;
     imageUrl?: string;

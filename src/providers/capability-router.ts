@@ -232,11 +232,61 @@ export async function executeCapability<TIn, TOut>(
         const extracted = adapter.extractRawData(rawResp.body);
         const parsedOut = adapter.outputSchema.safeParse(extracted);
         if (!parsedOut.success) {
+            const rawTopKeys =
+                rawResp.body && typeof rawResp.body === 'object' && !Array.isArray(rawResp.body)
+                    ? Object.keys(rawResp.body as Record<string, unknown>).slice(0, 8)
+                    : [Array.isArray(rawResp.body) ? 'array' : typeof rawResp.body];
+            const rawObj =
+                rawResp.body && typeof rawResp.body === 'object' && !Array.isArray(rawResp.body)
+                    ? (rawResp.body as Record<string, unknown>)
+                    : null;
+            const outField = rawObj?.output ?? rawObj?.data;
+            const outObj =
+                outField && typeof outField === 'object' && !Array.isArray(outField)
+                    ? (outField as Record<string, unknown>)
+                    : null;
+            const outKeys = outObj
+                ? Object.keys(outObj).slice(0, 8)
+                : outField !== undefined
+                  ? [Array.isArray(outField) ? `array(${outField.length})` : typeof outField]
+                  : [];
+            const innerData = outObj?.data;
+            const innerDataShape =
+                innerData === undefined
+                    ? ''
+                    : innerData === null
+                      ? 'data=null'
+                      : Array.isArray(innerData)
+                        ? `data=array(${innerData.length})`
+                        : typeof innerData === 'object'
+                          ? `data={${Object.keys(innerData as Record<string, unknown>).slice(0, 6).join(',')}}`
+                          : `data=${typeof innerData}:${String(innerData).slice(0, 40)}`;
+            const errHint =
+                typeof rawObj?.error === 'string'
+                    ? rawObj.error.slice(0, 60)
+                    : typeof rawObj?.message === 'string'
+                      ? rawObj.message.slice(0, 60)
+                      : typeof rawObj?.status === 'string'
+                        ? `status=${rawObj.status}`
+                        : '';
+            const issueSummaries = parsedOut.error.issues
+                .slice(0, 5)
+                .map((i) => `${i.path.join('.') || 'root'}: ${i.message}`);
             logger.warn('External provider schema drift detected', {
                 capability: opts.capability,
                 adapterId: adapter.id,
-                issues: parsedOut.error.issues.slice(0, 3).map((i) => `${i.path.join('.')}: ${i.message}`),
+                rawTopKeys,
+                outKeys,
+                innerDataShape,
+                errHint,
+                issues: issueSummaries,
             });
+            const firstPath = parsedOut.error.issues[0]?.path.join('.') || 'root';
+            const diagParts = [
+                firstPath,
+                ...(innerDataShape ? [innerDataShape] : [`out=${outKeys.join(',')}`]),
+                ...(errHint ? [errHint] : []),
+            ];
             const env = settleRawEnvelope<TOut>({
                 capability: opts.capability,
                 tier: adapter.tier,
@@ -245,6 +295,7 @@ export async function executeCapability<TIn, TOut>(
                 latencyMs: rawResp.latencyMs,
                 httpStatus: rawResp.httpStatus,
                 schemaDrift: true,
+                errorCode: `SCHEMA_DRIFT(${diagParts.join(' | ').slice(0, 140)})`,
             });
             tripBreaker(breakers, adapter.id, policy, nowMs());
             recordExternalProviderTelemetry(tenantId, adapter.provider, adapter.endpointSlug, triggerSource, env, opts.telemetrySink);
@@ -315,6 +366,10 @@ function tripBreaker(
     const openUntilMs =
         nextCount >= policy.breaker_fail_threshold ? now + policy.breaker_cooldown_sec * 1000 : 0;
     breakers.set(adapterId, { consecutiveFailures: nextCount, openUntilMs });
+}
+
+export function invalidateExternalPolicyCache(tenantId?: string): void {
+    defaultPolicyCache.invalidate(tenantId);
 }
 
 export function resetDefaultProviderMeshState(): void {

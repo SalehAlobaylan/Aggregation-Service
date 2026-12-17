@@ -32,6 +32,7 @@ import {
 import { uploadFileWithManifest } from "../storage/manifest.js";
 import { generateChaptersViaEnrichment, EnrichmentRequestError } from "../ai/enrichment-client.js";
 import { extractYouTubeVideoId, harvestYouTubeCommentAnchors } from "../services/comment-anchors.js";
+import { mergeClipAnchorsIntoCommentAnchors } from "../services/short-form-clip-radar.js";
 import type {
   AtomizationChapter,
   AtomizationInputResponse,
@@ -238,6 +239,16 @@ export const createAtomizationWorker = () => createWorker({
                 input.item.tenant_id,
               );
             }
+          }
+          const clipAnchorsRes = await cmsClient
+            .listClipAnchors(contentItemId, input.item.tenant_id, job.id, signal)
+            .catch(() => ({ anchors: [], clip_anchor_boost_score: 0 }));
+          if (clipAnchorsRes.anchors.length > 0) {
+            commentAnchors = mergeClipAnchorsIntoCommentAnchors(
+              commentAnchors,
+              clipAnchorsRes.anchors,
+              15,
+            );
           }
           const generated = await generateChaptersViaEnrichment(windows, {
             spendContext: { economics_attribution_ref: `content:${contentItemId}`, tenant_id: input.item.tenant_id, trigger_source: "media_atomization", system_run_id: stageClaim?.request_id ?? governed!.id },

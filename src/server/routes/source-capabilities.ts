@@ -1,5 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { config } from '../../config/index.js';
+import { invalidateExternalPolicyCache } from '../../providers/index.js';
+import { verifyInternalServiceAuth } from '../plugins/internal-auth.js';
 
 // Configuration evidence only: never contact an upstream source or expose keys.
 export function sourceCapabilities(enrichmentReady: boolean) {
@@ -78,6 +80,22 @@ export function sourceCapabilities(enrichmentReady: boolean) {
                 official_api_label: 'Reddit OAuth API',
                 monid_capability: 'reddit.subreddit_posts',
             },
+            TIKTOK: {
+                ready: monidConfigured,
+                reason: monidConfigured ? undefined : 'monid_key_missing',
+                native_ready: false,
+                native_label: 'None (Monid)',
+                official_api_ready: false,
+                monid_capability: 'tiktok.profile_videos',
+            },
+            INSTAGRAM: {
+                ready: monidConfigured,
+                reason: monidConfigured ? undefined : 'monid_key_missing',
+                native_ready: false,
+                native_label: 'None (Monid)',
+                official_api_ready: false,
+                monid_capability: 'instagram.reels',
+            },
         },
     };
 }
@@ -89,4 +107,17 @@ export function registerSourceCapabilityRoutes(server: FastifyInstance) {
         reply.header('Cache-Control', 'no-store');
         return sourceCapabilities(enrichmentReady);
     });
+
+    server.post<{ Body?: { tenant_id?: string } }>(
+        '/internal/external-providers/policy-changed',
+        { preHandler: verifyInternalServiceAuth },
+        async (request, reply) => {
+            const tenantId = typeof request.body?.tenant_id === 'string' && request.body.tenant_id.trim()
+                ? request.body.tenant_id.trim()
+                : undefined;
+            invalidateExternalPolicyCache(tenantId);
+            reply.header('Cache-Control', 'no-store');
+            return { ok: true, invalidated_tenant: tenantId ?? 'all' };
+        },
+    );
 }

@@ -14,6 +14,7 @@ import type { RawFetchedItem } from "../fetchers/types.js";
 export interface NormalizedItem {
   idempotencyKey: string;
   type: ContentType;
+  format?: string | null;
   source: SourceType;
   status: ContentStatus;
 
@@ -35,6 +36,19 @@ export interface NormalizedItem {
   thumbnailUrl: string | null;
   originalUrl: string;
   durationSec: number | null;
+
+  // Spoken Dispatch & Carousel provenance / gallery
+  sourceProvenance?: Record<string, unknown> | null;
+  companionAudioUrl?: string | null;
+  companionAudioDurationSec?: number | null;
+  isVerifiedOfficialSource?: boolean;
+  sharedAudioId?: string | null;
+  slideGallery?: Array<{
+    index: number;
+    image_url: string;
+    alt_text: string;
+    ocr_confidence: number;
+  }> | null;
 
   // Discovery
   topicTags: string[];

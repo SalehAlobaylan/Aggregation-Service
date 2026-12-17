@@ -10,9 +10,11 @@ import { getQueue, QUEUE_NAMES, type AtomizationJob, type AtomizationSweepJob } 
 import { logger } from '../observability/logger.js';
 import { createWorker } from './base-worker.js';
 import { isDependencyDeferral } from '../observability/job-projection.js';
+import { runSeriesStitchSweep } from '../media/series-stitcher.js';
 
 const REPEATABLE_NAME = 'atomization-cms-claim-repeatable';
 const INTERVAL_MS = 10_000;
+let seriesSweepInFlight = false;
 
 export const createAtomizationSweepWorker = () => createWorker({
   queueName: QUEUE_NAMES.ATOMIZATION_SWEEP,
@@ -21,19 +23,37 @@ export const createAtomizationSweepWorker = () => createWorker({
   shouldDeferFailure: (_job, error) => isDependencyDeferral(error),
   processor: async (job: Job<AtomizationSweepJob>, jobLogger): Promise<void> => {
     const claim = await cmsClient.claimAtomizationWork(job.id);
-    if (!claim) { jobLogger.debug('CMS has no atomization work to dispatch'); return; }
-    const queue = getQueue(QUEUE_NAMES.ATOMIZATION);
-    if (!queue) throw new Error('atomization queue unavailable');
-    const work: AtomizationJob = {
-      contentItemId: claim.parentContentItemId,
-      reason: 'sweeper',
-      workRequestId: claim.id,
-      workAttemptId: claim.attemptId,
-      workClaimToken: claim.claimToken,
-      workFenceToken: claim.fenceToken,
-      workInputFingerprint: claim.inputFingerprint,
-    };
-    await queue.add('atomize-cms-request', work, { jobId: claim.deterministicJobId, priority: 1, attempts: 1 });
+    if (claim) {
+      const queue = getQueue(QUEUE_NAMES.ATOMIZATION);
+      if (!queue) throw new Error('atomization queue unavailable');
+      const work: AtomizationJob = {
+        contentItemId: claim.parentContentItemId,
+        reason: 'sweeper',
+        workRequestId: claim.id,
+        workAttemptId: claim.attemptId,
+        workClaimToken: claim.claimToken,
+        workFenceToken: claim.fenceToken,
+        workInputFingerprint: claim.inputFingerprint,
+      };
+      await queue.add('atomize-cms-request', work, { jobId: claim.deterministicJobId, priority: 1, attempts: 1 });
+    } else {
+      jobLogger.debug('CMS has no atomization work to dispatch');
+    }
+
+    // V2 opt-in series stitching sweep runs after CMS atomization claim
+    // with bounded limit=1 and an in-process concurrency guard (preserving ROLE_TOPOLOGY_SCHEMA_VERSION).
+    if (!seriesSweepInFlight) {
+      seriesSweepInFlight = true;
+      await runSeriesStitchSweep({ requestId: job.id, limit: 1 })
+        .catch((error) => {
+          jobLogger.debug('Series stitch sweep skipped or deferred', {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        })
+        .finally(() => {
+          seriesSweepInFlight = false;
+        });
+    }
   },
 });
 

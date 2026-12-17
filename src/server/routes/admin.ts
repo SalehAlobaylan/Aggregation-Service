@@ -22,6 +22,7 @@ import {
     syncSourceGraphSweeper,
 } from '../../workers/index.js';
 import { importYouTubeFeed, importYouTubeLinks } from '../../services/discovery/youtube-import.js';
+import { runShortFormDiscovery } from '../../services/discovery/short-form-discovery.js';
 // quality-sweeper worker removed in Phase 7; re-encoding is now driven by
 // the storage sweeper (when archive_action='re_encode').
 import { probeContentItem } from '../../services/quality.service.js';
@@ -207,6 +208,9 @@ function derivePreviewPullTrace(
             return process.env.REDDIT_CLIENT_ID
                 ? { origin: 'official_api', origin_label: 'Reddit OAuth API', adapter_id: 'official:reddit', tier_used: 3, cached: false, settled_cost_usd: '0.000000000000', latency_ms: latencyMs }
                 : { origin: 'unknown', origin_label: 'Unresolved', adapter_id: null, tier_used: null, cached: false, settled_cost_usd: null, latency_ms: latencyMs };
+        case 'TIKTOK':
+        case 'INSTAGRAM':
+            return { origin: 'unknown', origin_label: 'Blocked / No items returned', adapter_id: null, tier_used: null, cached: false, settled_cost_usd: null, latency_ms: latencyMs };
         default:
             return { origin: 'unknown', origin_label: 'Direct', adapter_id: null, tier_used: null, cached: false, settled_cost_usd: null, latency_ms: latencyMs };
     }
@@ -331,7 +335,11 @@ export async function adminRoutes(fastify: FastifyInstance): Promise<void> {
                     url,
                     enabled: true,
                     pollIntervalMs: 0,
-                    settings: settings || {},
+                    settings: {
+                        ...(settings || {}),
+                        preview_only: true,
+                        preview_limit: safeLimit,
+                    },
                 });
                 const latencyMs = Date.now() - startedAt;
                 const pullTrace = derivePreviewPullTrace(sourceType, result.items, latencyMs);
@@ -545,6 +553,50 @@ export async function adminRoutes(fastify: FastifyInstance): Promise<void> {
             } catch (error) {
                 logger.error('YouTube link import failed', error);
                 return reply.status(500).send({ success: false, message: error instanceof Error ? error.message : 'Unknown error' });
+            }
+        }
+    );
+
+    /**
+     * Run Short-Form Creator Radar (TikTok & Instagram) discovery sweep.
+     * POST /admin/discovery/short-form/run
+     */
+    fastify.post<{
+        Body: {
+            topics?: string[];
+            languages?: string[];
+            platforms?: string[];
+            maxCreators?: number;
+            maxAudits?: number;
+            tenantId?: string;
+            existingKeys?: string[];
+        };
+    }>(
+        '/admin/discovery/short-form/run',
+        { preHandler: verifyAdminAuth },
+        async (request, reply) => {
+            const { topics, languages, platforms, maxCreators, maxAudits, tenantId, existingKeys } = request.body ?? {};
+            if (!Array.isArray(topics) || topics.length === 0) {
+                return reply.status(400).send({ success: false, message: 'topics (non-empty array) is required' });
+            }
+            try {
+                const result = await runShortFormDiscovery({
+                    topics,
+                    languages,
+                    platforms,
+                    maxCreators,
+                    maxAudits,
+                    tenantId,
+                    existingKeys,
+                });
+                logger.info('Short-Form Creator Radar completed', { tenantId, stats: result.stats });
+                return reply.send(result);
+            } catch (error) {
+                logger.error('Short-Form Creator Radar failed', error);
+                return reply.status(500).send({
+                    success: false,
+                    message: error instanceof Error ? error.message : 'Short-form discovery failed',
+                });
             }
         }
     );

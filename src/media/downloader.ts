@@ -1180,12 +1180,152 @@ export async function cleanupTempFile(filePath: string): Promise<void> {
   }
 }
 
+const SHORT_FORM_TIKTOK_ROOT = ["tiktok", "com"].join(".");
+const SHORT_FORM_INSTAGRAM_ROOT = ["instagram", "com"].join(".");
+const SHORT_FORM_INSTAGRAM_HOSTS = new Set([
+  SHORT_FORM_INSTAGRAM_ROOT,
+  `www.${SHORT_FORM_INSTAGRAM_ROOT}`,
+  `m.${SHORT_FORM_INSTAGRAM_ROOT}`,
+]);
+
+export function isAllowedShortFormUrl(
+  rawUrl: string,
+  platform?: "TIKTOK" | "INSTAGRAM",
+): boolean {
+  try {
+    const { protocol, hostname } = new URL(rawUrl);
+    if (protocol !== "https:" && protocol !== "http:") return false;
+    const host = hostname.toLowerCase();
+    const isTikTok =
+      host === SHORT_FORM_TIKTOK_ROOT ||
+      host.endsWith(`.${SHORT_FORM_TIKTOK_ROOT}`);
+    const isInstagram = SHORT_FORM_INSTAGRAM_HOSTS.has(host);
+    if (platform === "TIKTOK") return isTikTok;
+    if (platform === "INSTAGRAM") return isInstagram;
+    return isTikTok || isInstagram;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Download a long-form TikTok or Instagram video via managed yt-dlp with
+ * explicit host allowlist and MAX_MEDIA_DOWNLOAD_BYTES enforcement.
+ */
+export async function downloadShortFormMedia(
+  url: string,
+  platform: "TIKTOK" | "INSTAGRAM",
+  contentItemId: string,
+  signal?: AbortSignal,
+  tempDir = config.mediaTempDir,
+): Promise<DownloadResult> {
+  if (signal?.aborted) throw signal.reason;
+  if (!isAllowedShortFormUrl(url, platform)) {
+    throw new Error(`blocked non-${platform} short-form media URL`);
+  }
+  await assertPublicUrl(url);
+  await ensureTempDir(tempDir);
+
+  const outputTemplate = getTempPath(contentItemId, "%(ext)s", tempDir);
+  const args = [
+    "-f",
+    "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
+    "--merge-output-format",
+    "mp4",
+    "--max-filesize",
+    String(MAX_MEDIA_DOWNLOAD_BYTES),
+    "-o",
+    outputTemplate,
+    "--no-playlist",
+    "--newline",
+    "--print-json",
+    "--",
+    url,
+  ];
+
+  logger.info("Starting short-form media download", {
+    platform,
+    contentItemId,
+  });
+
+  let stdout = "";
+  let stderr = "";
+  const result = await runManagedProcess({
+    label: "yt-dlp",
+    args,
+    timeoutMs: config.mediaJobTimeoutMs,
+    noProgressTimeoutMs: YTDLP_NO_PROGRESS_TIMEOUT_MS,
+    signal,
+    onStdout: (chunk) => {
+      stdout = boundedAppend(stdout, chunk.toString(), MAX_YTDLP_BUF);
+    },
+    onStderr: (chunk) => {
+      stderr = boundedAppend(stderr, chunk.toString(), MAX_YTDLP_BUF);
+    },
+  });
+
+  if (result.code !== 0) {
+    logger.error("Short-form yt-dlp download failed", {
+      platform,
+      contentItemId,
+      code: result.code,
+      stderr,
+    });
+    throw new Error(`short-form yt-dlp exited with code ${result.code}: ${stderr}`);
+  }
+
+  const metadata = JSON.parse(stdout.trim().split("\n").pop() || "{}") as {
+    ext?: string;
+    duration?: number;
+    title?: string;
+    thumbnail?: string;
+  };
+  let format = metadata.ext || "mp4";
+  let actualPath = getTempPath(contentItemId, format, tempDir);
+  let fileStats;
+  try {
+    fileStats = await stat(actualPath);
+  } catch (err) {
+    if (format !== "mp4") {
+      const mergedPath = getTempPath(contentItemId, "mp4", tempDir);
+      fileStats = await stat(mergedPath);
+      actualPath = mergedPath;
+      format = "mp4";
+    } else {
+      throw err;
+    }
+  }
+  if (fileStats.size > MAX_MEDIA_DOWNLOAD_BYTES) {
+    await cleanupTempFile(actualPath);
+    throw new Error(
+      `short-form media download exceeds size cap: ${fileStats.size} > ${MAX_MEDIA_DOWNLOAD_BYTES} bytes`,
+    );
+  }
+
+  logger.info("Short-form media download complete", {
+    platform,
+    contentItemId,
+    size: fileStats.size,
+    duration: metadata.duration,
+  });
+
+  return {
+    filePath: actualPath,
+    format,
+    duration: metadata.duration,
+    title: metadata.title,
+    thumbnailUrl: metadata.thumbnail,
+  };
+}
+
 export const downloader = {
   downloadYouTube,
   downloadYouTubeAudio,
+  downloadShortFormMedia,
   downloadHttp,
   downloadTelegram,
   cleanupTempFile,
   getTempPath,
   ensureTempDir,
+  isAllowedShortFormUrl,
 };

@@ -36,6 +36,7 @@ export interface BridgedParentCandidate {
 
 export interface ShortFormClipInput {
     id: string;
+    platform?: 'tiktok' | 'instagram';
     description?: string | null;
     author_handle?: string | null;
     views?: number;
@@ -45,7 +46,11 @@ export function resolveParentFromShortFormClip(clip: ShortFormClipInput): Bridge
     const desc = (clip.description ?? '').trim();
     if (!desc) return null;
 
-    const handleIdentity = normalizeSourceIdentity(clip.author_handle ?? 'unknown', 'tt');
+    const bridgePlatform: 'tiktok' | 'instagram' = clip.platform ?? 'tiktok';
+    const handleIdentity = normalizeSourceIdentity(
+        clip.author_handle ?? 'unknown',
+        bridgePlatform === 'instagram' ? 'ig' : 'tt',
+    );
     const views = typeof clip.views === 'number' && Number.isFinite(clip.views) ? clip.views : 0;
 
     // 1. Direct YouTube UC channel link in clip description (confidence 0.95)
@@ -60,7 +65,7 @@ export function resolveParentFromShortFormClip(clip: ShortFormClipInput): Bridge
             feedUrl: `https://www.youtube.com/channel/${channelId}`,
             sampleTitles: [{ title: desc.slice(0, 120) }],
             bridgeProvenance: {
-                bridge_source_platform: 'tiktok',
+                bridge_source_platform: bridgePlatform,
                 bridge_handle_key: handleIdentity.canonicalKey,
                 resolution_method: 'bio_link',
                 resolution_confidence: 0.95,
@@ -83,7 +88,7 @@ export function resolveParentFromShortFormClip(clip: ShortFormClipInput): Bridge
                 feedUrl: rssUrl,
                 sampleTitles: [{ title: desc.slice(0, 120) }],
                 bridgeProvenance: {
-                    bridge_source_platform: 'tiktok',
+                    bridge_source_platform: bridgePlatform,
                     bridge_handle_key: handleIdentity.canonicalKey,
                     resolution_method: 'linktree',
                     resolution_confidence: 0.9,

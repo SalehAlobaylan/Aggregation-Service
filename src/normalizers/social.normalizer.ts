@@ -9,7 +9,7 @@ import type { ContentType, SourceType } from '../queues/schemas.js';
 
 export const socialNormalizer: Normalizer = {
     contentType: 'COMMENT', // Default, but will be determined by source
-    sourceTypes: ['REDDIT', 'TWITTER'],
+    sourceTypes: ['REDDIT', 'TWITTER', 'TIKTOK', 'INSTAGRAM'],
 
     normalize(item: RawFetchedItem): NormalizedItem {
         // Generate idempotency key
@@ -21,6 +21,14 @@ export const socialNormalizer: Normalizer = {
 
         // Determine content type based on source
         let contentType: ContentType = 'COMMENT';
+        let contentFormat: string | null = null;
+        let contentLanguage: 'ar' | 'en' | null = null;
+        let sourceProvenance: Record<string, unknown> | null = null;
+        let companionAudioUrl: string | null = null;
+        let companionAudioDurationSec: number | null = null;
+        let isVerifiedOfficialSource: boolean | undefined;
+        let sharedAudioId: string | null = null;
+        let slideGallery: NormalizedItem['slideGallery'] = null;
         let source: SourceType = item.sourceType;
         let sourceName = 'Unknown';
 
@@ -30,6 +38,55 @@ export const socialNormalizer: Normalizer = {
         } else if (item.sourceType === 'REDDIT') {
             contentType = 'COMMENT';
             sourceName = `r/${item.metadata.subreddit as string}` || 'Reddit';
+        } else if (item.sourceType === 'TIKTOK' || item.sourceType === 'INSTAGRAM') {
+            const routeClass = item.metadata.shortFormRouteClass;
+            // Only long spoken pods are legal Pods video units. Spoken news
+            // dispatches emit canonical type='NEWS' + format='DISPATCH', and
+            // OCR'd carousel explainers emit type='NEWS' + format='CAROUSEL'.
+            if (routeClass === 'long_spoken_pod') {
+                contentType = 'VIDEO';
+            } else if (routeClass === 'spoken_news_dispatch') {
+                contentType = 'NEWS';
+                contentFormat = 'DISPATCH';
+            } else if (routeClass === 'carousel_explainer') {
+                contentType = 'NEWS';
+                contentFormat = 'CAROUSEL';
+            } else {
+                contentType = 'ARTICLE';
+            }
+            sourceName =
+                (item.metadata.authorHandle as string) ||
+                item.author ||
+                (item.sourceType === 'TIKTOK' ? 'TikTok' : 'Instagram');
+
+            const rawLang = item.metadata.language;
+            if (rawLang === 'ar' || rawLang === 'en') {
+                contentLanguage = rawLang;
+            }
+            if (
+                item.metadata.sourceProvenance &&
+                typeof item.metadata.sourceProvenance === 'object'
+            ) {
+                sourceProvenance = item.metadata.sourceProvenance as Record<string, unknown>;
+            }
+            if (typeof item.metadata.companionAudioUrl === 'string' && item.metadata.companionAudioUrl) {
+                companionAudioUrl = item.metadata.companionAudioUrl;
+            }
+            if (
+                typeof item.metadata.companionAudioDurationSec === 'number' &&
+                item.metadata.companionAudioDurationSec > 0
+            ) {
+                companionAudioDurationSec = Math.round(item.metadata.companionAudioDurationSec);
+            }
+            if (typeof item.metadata.isVerifiedOfficialSource === 'boolean') {
+                isVerifiedOfficialSource = item.metadata.isVerifiedOfficialSource;
+            }
+            if (typeof item.metadata.sharedAudioId === 'string' && item.metadata.sharedAudioId.trim()) {
+                sharedAudioId = item.metadata.sharedAudioId.trim();
+            }
+            if (Array.isArray(item.metadata.slideGallery) && item.metadata.slideGallery.length > 0) {
+                slideGallery = item.metadata.slideGallery as NormalizedItem['slideGallery'];
+            }
         }
 
         // Build engagement metadata
@@ -45,6 +102,7 @@ export const socialNormalizer: Normalizer = {
         return {
             idempotencyKey,
             type: contentType,
+            format: contentFormat,
             source,
             // Embedding write-back is the readiness gate for every text item.
             status: 'PENDING',
@@ -52,6 +110,7 @@ export const socialNormalizer: Normalizer = {
             title: item.title.substring(0, 255), // Limit title length
             bodyText: item.content || null,
             excerpt: item.excerpt || null,
+            contentLanguage,
 
             author: item.author || null,
             sourceName,
@@ -60,7 +119,14 @@ export const socialNormalizer: Normalizer = {
             mediaUrl: null,
             thumbnailUrl: item.thumbnailUrl || null,
             originalUrl: item.url,
-            durationSec: null,
+            durationSec: typeof item.duration === 'number' ? item.duration : null,
+
+            sourceProvenance,
+            companionAudioUrl,
+            companionAudioDurationSec,
+            isVerifiedOfficialSource,
+            sharedAudioId,
+            slideGallery,
 
             topicTags: extractTags(item),
             metadata: {
@@ -88,6 +154,17 @@ function extractTags(item: RawFetchedItem): string[] {
     // From Reddit subreddit
     if (item.metadata.subreddit) {
         tags.push(item.metadata.subreddit as string);
+    }
+
+    // From spoken dispatch or carousel entities
+    for (const entityList of [item.metadata.dispatchEntities, item.metadata.carouselEntities]) {
+        if (Array.isArray(entityList)) {
+            for (const ent of entityList) {
+                if (typeof ent === 'string' && ent.trim()) {
+                    tags.push(ent.trim());
+                }
+            }
+        }
     }
 
     // Extract hashtags from Twitter content

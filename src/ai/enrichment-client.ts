@@ -742,3 +742,264 @@ export async function fetchApplePodcastRelated(
     }
     return (await response.json()) as ApplePodcastRelatedResult;
 }
+
+export interface DecisionItemResult {
+    subject_id?: string | null;
+    task_key: string;
+    task_version: string;
+    backend_provider: string;
+    backend_model: string;
+    cached?: boolean;
+    outcomes: Record<string, unknown>;
+    primary_label: string;
+    primary_prob: number;
+    escalate_s2?: boolean;
+    escalation_reason?: string | null;
+    avoided_cost_usd?: number;
+}
+
+export interface DecisionEvaluateResponse {
+    task_key: string;
+    mode: string;
+    results: DecisionItemResult[];
+}
+
+export async function evaluateDecisionViaEnrichment(
+    taskKey: string,
+    items: Array<Record<string, unknown>>,
+    opts: {
+        spendContext: AISpendContext;
+        requestId?: string;
+        signal?: AbortSignal;
+    },
+): Promise<DecisionEvaluateResponse> {
+    const response = await fetch(`${baseUrl()}/v1/decision/evaluate`, {
+        method: 'POST',
+        body: JSON.stringify({
+            task_key: taskKey,
+            items,
+            spend_context: opts.spendContext,
+        }),
+        headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders(),
+            ...tracingHeaders(opts.requestId),
+        },
+        signal: requestSignal(opts.signal, 30_000),
+    });
+
+    if (!response.ok) {
+        const errorText = await response.text().catch(() => '');
+        let payload: EnrichmentErrorPayload = {};
+        try { payload = JSON.parse(errorText) as EnrichmentErrorPayload; } catch { /* ignore */ }
+        throw new EnrichmentRequestError(
+            `Enrichment /v1/decision/evaluate failed: ${payload.error ?? response.statusText}`,
+            response.status,
+            payload.retryable ?? (response.status === 429 || response.status >= 500),
+            payload.retry_after_seconds,
+            payload.error_code,
+        );
+    }
+
+    return (await response.json()) as DecisionEvaluateResponse;
+}
+
+export interface ShortFormDispatchRequest {
+    platform: 'TIKTOK' | 'INSTAGRAM';
+    creator_handle: string;
+    creator_display_name?: string | null;
+    language_hint?: 'ar' | 'en' | 'auto';
+    caption?: string;
+    transcript_text?: string;
+    published_at?: string | null;
+    is_verified_official?: boolean;
+}
+
+export interface ShortFormDispatchResponse {
+    language: 'ar' | 'en';
+    headline: string;
+    summary_bullets: string[];
+    body_paragraphs: string[];
+    verbatim_pull_quote: string | null;
+    quote_verified: boolean;
+    entities: string[];
+    is_breaking_announcement: boolean;
+    model_provenance: {
+        provider: string;
+        model: string;
+        cached: boolean;
+    };
+}
+
+export async function synthesizeShortFormDispatchViaEnrichment(
+    payload: ShortFormDispatchRequest,
+    opts: {
+        spendContext: AISpendContext;
+        requestId?: string;
+        signal?: AbortSignal;
+    },
+): Promise<ShortFormDispatchResponse> {
+    const response = await fetch(`${baseUrl()}/v1/short-form/dispatch`, {
+        method: 'POST',
+        body: JSON.stringify({
+            ...payload,
+            spend_context: opts.spendContext,
+        }),
+        headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders(),
+            ...tracingHeaders(opts.requestId),
+        },
+        signal: requestSignal(opts.signal, 45_000),
+    });
+
+    if (!response.ok) {
+        const errorText = await response.text().catch(() => '');
+        let errPayload: EnrichmentErrorPayload = {};
+        try { errPayload = JSON.parse(errorText) as EnrichmentErrorPayload; } catch { /* ignore */ }
+        throw new EnrichmentRequestError(
+            `Enrichment /v1/short-form/dispatch failed: ${errPayload.error ?? response.statusText}`,
+            response.status,
+            errPayload.retryable ?? (response.status === 429 || response.status >= 500),
+            errPayload.retry_after_seconds,
+            errPayload.error_code,
+        );
+    }
+
+    return (await response.json()) as ShortFormDispatchResponse;
+}
+
+export interface CarouselSlideInput {
+    index: number;
+    extracted_text: string;
+    confidence: number;
+    detected_numbers: string[];
+}
+
+export interface CarouselArticleRequest {
+    platform: 'TIKTOK' | 'INSTAGRAM';
+    creator_handle: string;
+    creator_display_name?: string | null;
+    caption?: string;
+    language_hint?: 'ar' | 'en' | 'auto';
+    slides: CarouselSlideInput[];
+}
+
+export interface CarouselArticleSection {
+    heading: string;
+    body: string;
+    source_slide_indices: number[];
+}
+
+export interface CarouselArticleResponse {
+    language: 'ar' | 'en';
+    headline: string;
+    sections: CarouselArticleSection[];
+    numeric_fidelity_passed: boolean;
+    entities: string[];
+    model_provenance: {
+        provider: string;
+        model: string;
+        cached: boolean;
+    } | null;
+}
+
+export async function synthesizeCarouselArticleViaEnrichment(
+    payload: CarouselArticleRequest,
+    opts: {
+        spendContext: AISpendContext;
+        requestId?: string;
+        signal?: AbortSignal;
+    },
+): Promise<CarouselArticleResponse> {
+    const response = await fetch(`${baseUrl()}/v1/short-form/carousel-article`, {
+        method: 'POST',
+        body: JSON.stringify({
+            ...payload,
+            spend_context: opts.spendContext,
+        }),
+        headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders(),
+            ...tracingHeaders(opts.requestId),
+        },
+        signal: requestSignal(opts.signal, 45_000),
+    });
+
+    if (!response.ok) {
+        const errorText = await response.text().catch(() => '');
+        let errPayload: EnrichmentErrorPayload = {};
+        try { errPayload = JSON.parse(errorText) as EnrichmentErrorPayload; } catch { /* ignore */ }
+        throw new EnrichmentRequestError(
+            `Enrichment /v1/short-form/carousel-article failed: ${errPayload.error ?? response.statusText}`,
+            response.status,
+            errPayload.retryable ?? (response.status === 429 || response.status >= 500),
+            errPayload.retry_after_seconds,
+            errPayload.error_code,
+        );
+    }
+
+    return (await response.json()) as CarouselArticleResponse;
+}
+
+export interface ClipAlignWindowInput {
+    index: number;
+    start_sec: number;
+    end_sec: number;
+    text: string;
+}
+
+export interface ClipAnchorAlignRequest {
+    clip_transcript: string;
+    parent_windows: ClipAlignWindowInput[];
+    min_confidence?: number;
+}
+
+export interface ClipAnchorAlignResponse {
+    matched: boolean;
+    matched_start_ms: number | null;
+    matched_end_ms: number | null;
+    match_confidence: number;
+    matched_window_index: number | null;
+    dense_cosine: number;
+    lexical_overlap: number;
+}
+
+export async function alignClipAnchorViaEnrichment(
+    payload: ClipAnchorAlignRequest,
+    opts: {
+        spendContext: AISpendContext;
+        requestId?: string;
+        signal?: AbortSignal;
+    },
+): Promise<ClipAnchorAlignResponse> {
+    const response = await fetch(`${baseUrl()}/v1/short-form/align-clip-anchor`, {
+        method: 'POST',
+        body: JSON.stringify({
+            ...payload,
+            parent_windows: payload.parent_windows.slice(0, 400),
+            spend_context: opts.spendContext,
+        }),
+        headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders(),
+            ...tracingHeaders(opts.requestId),
+        },
+        signal: requestSignal(opts.signal, 45_000),
+    });
+
+    if (!response.ok) {
+        const errorText = await response.text().catch(() => '');
+        let errPayload: EnrichmentErrorPayload = {};
+        try { errPayload = JSON.parse(errorText) as EnrichmentErrorPayload; } catch { /* ignore */ }
+        throw new EnrichmentRequestError(
+            `Enrichment /v1/short-form/align-clip-anchor failed: ${errPayload.error ?? response.statusText}`,
+            response.status,
+            errPayload.retryable ?? (response.status === 429 || response.status >= 500),
+            errPayload.retry_after_seconds,
+            errPayload.error_code,
+        );
+    }
+
+    return (await response.json()) as ClipAnchorAlignResponse;
+}

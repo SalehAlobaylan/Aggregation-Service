@@ -50,9 +50,24 @@ import {
     spotifyPodcastSearchOutputSchema,
 } from './contracts/spotify.js';
 import {
+    extractInstagramAudioReelsRaw,
+    extractInstagramReelsRaw,
+    extractInstagramReelTranscriptRaw,
+    extractTikTokCommentsRaw,
+    extractTikTokProfileVideosRaw,
     extractTikTokSearchRaw,
+    instagramAudioReelsInputSchema,
+    instagramAudioReelsOutputSchema,
     instagramProfilePostsInputSchema,
     instagramProfilePostsOutputSchema,
+    instagramReelsInputSchema,
+    instagramReelsOutputSchema,
+    instagramReelTranscriptInputSchema,
+    instagramReelTranscriptOutputSchema,
+    tiktokCommentsInputSchema,
+    tiktokCommentsOutputSchema,
+    tiktokProfileVideosInputSchema,
+    tiktokProfileVideosOutputSchema,
     tiktokSearchInputSchema,
     tiktokSearchOutputSchema,
     tiktokTranscriptInputSchema,
@@ -63,6 +78,17 @@ export function defineCapabilityAdapter<TIn, TOut>(
     adapter: CapabilityAdapter<TIn, TOut>,
 ): CapabilityAdapter<TIn, TOut> {
     return Object.freeze(adapter);
+}
+
+function unwrapMonidData(raw: unknown): unknown {
+    if (!raw || typeof raw !== 'object') return raw;
+    const obj = raw as Record<string, unknown>;
+    const outer = 'output' in obj && obj.output !== undefined ? obj.output : obj;
+    if (outer && typeof outer === 'object' && !Array.isArray(outer) && 'data' in (outer as object)) {
+        const inner = (outer as Record<string, unknown>).data;
+        if (inner !== undefined && inner !== null) return inner;
+    }
+    return outer;
 }
 
 const ADAPTERS: CapabilityAdapter<any, any>[] = [
@@ -224,7 +250,7 @@ const ADAPTERS: CapabilityAdapter<any, any>[] = [
             maxCost: 0,
             tag: `wahb:${ctx.tenantId}:${ctx.capability}`,
         }),
-        extractRawData: (raw) => (raw && typeof raw === 'object' && 'data' in (raw as object) ? (raw as Record<string, unknown>).data : raw),
+        extractRawData: unwrapMonidData,
     }),
     defineCapabilityAdapter({
         id: 'monid:crawl4ai:/youtube/comments',
@@ -245,7 +271,7 @@ const ADAPTERS: CapabilityAdapter<any, any>[] = [
             maxCost: ctx.maxCostUsd,
             tag: `wahb:${ctx.tenantId}:${ctx.capability}`,
         }),
-        extractRawData: (raw) => (raw && typeof raw === 'object' && 'data' in (raw as object) ? (raw as Record<string, unknown>).data : raw),
+        extractRawData: unwrapMonidData,
     }),
 
     // ── Telegram Public Channel Fallback ───────────────────────────────────
@@ -356,7 +382,7 @@ const ADAPTERS: CapabilityAdapter<any, any>[] = [
             maxCost: ctx.maxCostUsd,
             tag: `wahb:${ctx.tenantId}:${ctx.capability}`,
         }),
-        extractRawData: (raw) => (raw && typeof raw === 'object' && 'data' in (raw as object) ? (raw as Record<string, unknown>).data : raw),
+        extractRawData: unwrapMonidData,
     }),
     defineCapabilityAdapter({
         id: 'monid:scrapecreators:/spotify/podcast-episodes',
@@ -377,7 +403,7 @@ const ADAPTERS: CapabilityAdapter<any, any>[] = [
             maxCost: ctx.maxCostUsd,
             tag: `wahb:${ctx.tenantId}:${ctx.capability}`,
         }),
-        extractRawData: (raw) => (raw && typeof raw === 'object' && 'data' in (raw as object) ? (raw as Record<string, unknown>).data : raw),
+        extractRawData: unwrapMonidData,
     }),
 
     // ── Short-Form Bridge / Pulse (non-Pods; ready for Plans 02/05) ────────
@@ -421,11 +447,7 @@ const ADAPTERS: CapabilityAdapter<any, any>[] = [
             maxCost: 0,
             tag: `wahb:${ctx.tenantId}:${ctx.capability}`,
         }),
-        extractRawData: (raw) => {
-            if (!raw || typeof raw !== 'object') return raw;
-            const obj = raw as Record<string, unknown>;
-            return obj.output ?? obj.data ?? raw;
-        },
+        extractRawData: unwrapMonidData,
     }),
     defineCapabilityAdapter({
         id: 'monid:sft:/free/instagram/posts',
@@ -446,7 +468,158 @@ const ADAPTERS: CapabilityAdapter<any, any>[] = [
             maxCost: 0,
             tag: `wahb:${ctx.tenantId}:${ctx.capability}`,
         }),
-        extractRawData: (raw) => (raw && typeof raw === 'object' && 'data' in (raw as object) ? (raw as Record<string, unknown>).data : raw),
+        extractRawData: unwrapMonidData,
+    }),
+
+    // ── Short-Form Source Foundation (TikTok & Instagram) ─────────────────
+    defineCapabilityAdapter({
+        id: 'monid:litescrape:/tiktok/profile-videos',
+        capability: 'tiktok.profile_videos',
+        tier: 2,
+        provider: 'monid:litescrape',
+        endpointSlug: '/tiktok/profile-videos',
+        usageModelKind: 'PER_CALL',
+        unitUsd: 0.00015,
+        inputSchema: tiktokProfileVideosInputSchema,
+        outputSchema: tiktokProfileVideosOutputSchema,
+        estimateCostUsd: () => 0.00015,
+        countResults: (out) => out.videos.length,
+        toMonidRequest: (input, ctx) => ({
+            provider: 'litescrape',
+            endpoint: '/tiktok/profile-videos',
+            queryParams: { handle: input.handle.replace(/^@/, ''), count: Math.min(35, input.limit) },
+            maxCost: ctx.maxCostUsd,
+            tag: `wahb:${ctx.tenantId}:${ctx.capability}`,
+        }),
+        extractRawData: extractTikTokProfileVideosRaw,
+    }),
+    defineCapabilityAdapter({
+        id: 'monid:sft:/free/instagram/reels',
+        capability: 'instagram.reels',
+        tier: 1,
+        provider: 'monid:sft',
+        endpointSlug: '/free/instagram/reels',
+        usageModelKind: 'FREE',
+        unitUsd: 0,
+        inputSchema: instagramReelsInputSchema,
+        outputSchema: instagramReelsOutputSchema,
+        estimateCostUsd: () => 0,
+        countResults: (out) => out.reels.length,
+        toMonidRequest: (input, ctx) => ({
+            provider: 'sft',
+            endpoint: '/free/instagram/reels',
+            body: { handle: input.handle.replace(/^@/, ''), limit: Math.min(12, input.limit) },
+            maxCost: 0,
+            tag: `wahb:${ctx.tenantId}:${ctx.capability}`,
+        }),
+        extractRawData: extractInstagramReelsRaw,
+    }),
+    defineCapabilityAdapter({
+        id: 'monid:scrapecreators:/instagram/user-reels',
+        capability: 'instagram.reels',
+        tier: 2,
+        provider: 'monid:scrapecreators',
+        endpointSlug: '/instagram/user-reels',
+        usageModelKind: 'PER_CALL',
+        unitUsd: 0.00188,
+        inputSchema: instagramReelsInputSchema,
+        outputSchema: instagramReelsOutputSchema,
+        estimateCostUsd: () => 0.00188,
+        countResults: (out) => out.reels.length,
+        toMonidRequest: (input, ctx) => ({
+            provider: 'scrapecreators',
+            endpoint: '/instagram/user-reels',
+            queryParams: { handle: input.handle.replace(/^@/, ''), trim: true },
+            maxCost: ctx.maxCostUsd,
+            tag: `wahb:${ctx.tenantId}:${ctx.capability}`,
+        }),
+        extractRawData: extractInstagramReelsRaw,
+    }),
+    defineCapabilityAdapter({
+        id: 'monid:anyapi:/instagram.reel_transcript',
+        capability: 'instagram.reel_transcript',
+        tier: 2,
+        provider: 'monid:anyapi',
+        endpointSlug: '/instagram.reel_transcript',
+        usageModelKind: 'PER_CALL',
+        unitUsd: 0.0045,
+        inputSchema: instagramReelTranscriptInputSchema,
+        outputSchema: instagramReelTranscriptOutputSchema,
+        estimateCostUsd: () => 0.0045,
+        countResults: (out) => (out.text.trim().length > 0 ? 1 : 0),
+        toMonidRequest: (input, ctx) => ({
+            provider: 'anyapi',
+            endpoint: '/instagram.reel_transcript',
+            body: { url: input.url },
+            maxCost: ctx.maxCostUsd,
+            tag: `wahb:${ctx.tenantId}:${ctx.capability}`,
+        }),
+        extractRawData: extractInstagramReelTranscriptRaw,
+    }),
+
+    // ── Shared-Audio & Creator Perspectives (Plan 04) ─────────────────────
+    defineCapabilityAdapter({
+        id: 'monid:scrapecreators:/instagram/audio-reels',
+        capability: 'instagram.audio_reels',
+        tier: 2,
+        provider: 'monid:scrapecreators',
+        endpointSlug: '/instagram/audio-reels',
+        usageModelKind: 'PER_CALL',
+        unitUsd: 0.00188,
+        inputSchema: instagramAudioReelsInputSchema,
+        outputSchema: instagramAudioReelsOutputSchema,
+        estimateCostUsd: () => 0.00188,
+        countResults: (out) => out.reels.length,
+        toMonidRequest: (input, ctx) => ({
+            provider: 'scrapecreators',
+            endpoint: '/instagram/audio-reels',
+            queryParams: { audio_id: input.audioId, limit: input.limit },
+            maxCost: ctx.maxCostUsd,
+            tag: `wahb:${ctx.tenantId}:${ctx.capability}`,
+        }),
+        extractRawData: extractInstagramAudioReelsRaw,
+    }),
+    defineCapabilityAdapter({
+        id: 'monid:sft:/free/tiktok/comments',
+        capability: 'tiktok.comments',
+        tier: 1,
+        provider: 'monid:sft',
+        endpointSlug: '/free/tiktok/comments',
+        usageModelKind: 'FREE',
+        unitUsd: 0,
+        inputSchema: tiktokCommentsInputSchema,
+        outputSchema: tiktokCommentsOutputSchema,
+        estimateCostUsd: () => 0,
+        countResults: (out) => out.comments.length,
+        toMonidRequest: (input, ctx) => ({
+            provider: 'sft',
+            endpoint: '/free/tiktok/comments',
+            body: { video: input.videoUrl, limit: Math.min(20, input.limit) },
+            maxCost: 0,
+            tag: `wahb:${ctx.tenantId}:${ctx.capability}`,
+        }),
+        extractRawData: extractTikTokCommentsRaw,
+    }),
+    defineCapabilityAdapter({
+        id: 'monid:anyapi:/tiktok.video_comments',
+        capability: 'tiktok.comments',
+        tier: 2,
+        provider: 'monid:anyapi',
+        endpointSlug: '/tiktok.video_comments',
+        usageModelKind: 'PER_CALL',
+        unitUsd: 0.00044,
+        inputSchema: tiktokCommentsInputSchema,
+        outputSchema: tiktokCommentsOutputSchema,
+        estimateCostUsd: () => 0.00044,
+        countResults: (out) => out.comments.length,
+        toMonidRequest: (input, ctx) => ({
+            provider: 'anyapi',
+            endpoint: '/tiktok.video_comments',
+            body: { url: input.videoUrl, count: input.limit },
+            maxCost: ctx.maxCostUsd,
+            tag: `wahb:${ctx.tenantId}:${ctx.capability}`,
+        }),
+        extractRawData: extractTikTokCommentsRaw,
     }),
 ];
 

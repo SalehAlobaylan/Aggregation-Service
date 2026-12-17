@@ -14,6 +14,7 @@ import { snapshotDigest } from "./route-planner.js";
 export interface UploadedAudioLadderRendition {
   tier: AudioQualityTier;
   url: string;
+  key?: string;
   manifestId: string;
   bitrateKbps: number;
   maxBitrateKbps: number;
@@ -121,6 +122,7 @@ export async function createAndUploadAudioDeliveryLadder(
     });
   }
   for (const output of encoded) {
+    const objectKey = `${input.storagePrefix}/audio-${output.tier}-${output.targetBitrateKbps}k.m4a`;
     const uploaded = await uploadFileWithManifest(
       {
         tenantId: input.tenantId,
@@ -133,7 +135,7 @@ export async function createAndUploadAudioDeliveryLadder(
         outerFenceToken: input.outerFenceToken,
         artifactRole: input.artifactRole,
         durationMs: Math.round(output.duration * 1000),
-        key: `${input.storagePrefix}/audio-${output.tier}-${output.targetBitrateKbps}k.m4a`,
+        key: objectKey,
         filePath: output.outputPath,
         contentType: "audio/mp4",
         cacheControl: "public, max-age=31536000, immutable",
@@ -151,6 +153,7 @@ export async function createAndUploadAudioDeliveryLadder(
     renditions.push({
       tier: output.tier,
       url: uploaded.url,
+      key: objectKey,
       manifestId: uploaded.manifestId,
       bitrateKbps: output.measuredBitrateKbps,
       maxBitrateKbps: output.maxBitrateKbps,

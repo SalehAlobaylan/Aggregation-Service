@@ -50,6 +50,14 @@ function buildRateLimits(): Record<string, RateLimitConfig> {
             maxRequests: parseInt(process.env['RATE_LIMIT_MAX_REQUESTS_ITUNES'] || '20'),
             windowMs,
         },
+        TIKTOK: {
+            maxRequests: parseInt(process.env['RATE_LIMIT_MAX_REQUESTS_TIKTOK'] || '30'),
+            windowMs,
+        },
+        INSTAGRAM: {
+            maxRequests: parseInt(process.env['RATE_LIMIT_MAX_REQUESTS_INSTAGRAM'] || '30'),
+            windowMs,
+        },
     };
 }
 

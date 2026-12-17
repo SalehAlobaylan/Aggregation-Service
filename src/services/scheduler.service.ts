@@ -17,6 +17,8 @@ const DEFAULT_POLL_INTERVALS: Record<SourceType, number> = {
     PODCAST_DISCOVERY: 86400000, // 24 hours (discovery is slower cadence)
     REDDIT: 600000,   // 10 minutes
     TWITTER: 1800000, // 30 minutes
+    TIKTOK: 3600000,  // 1 hour
+    INSTAGRAM: 3600000, // 1 hour
     UPLOAD: 0,        // Never poll (manual only)
     MANUAL: 0,        // Never poll
 };

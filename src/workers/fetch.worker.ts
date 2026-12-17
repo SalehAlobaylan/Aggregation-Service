@@ -45,7 +45,11 @@ async function processDurableFetch(job: Job<FetchJob>, jobLogger: ReturnType<typ
     }
     const { sourceId, sourceType, config } = job.data;
     const pageId = job.data.sourceRunPageId;
-    const settings = (config.settings as Record<string, unknown>) || {};
+    const rawSettings = (config.settings as Record<string, unknown>) || {};
+    const settings: Record<string, unknown> = {
+        ...rawSettings,
+        ...(typeof rawSettings.tenant_id === 'string' && rawSettings.tenant_id ? {} : { tenant_id: envelope.tenantId }),
+    };
     const sourceConfig: SourceConfig = {
         id: sourceId, type: sourceType, name: (config.name as string) || sourceId,
         url: config.url as string, enabled: true, pollIntervalMs: (config.pollIntervalMs as number) || 300000,
@@ -267,7 +271,10 @@ export const createFetchWorker = () => createWorker({
             url: config.url as string,
             enabled: true,
             pollIntervalMs: (config.pollIntervalMs as number) || 300000,
-            settings: (config.settings as Record<string, unknown>) || {},
+            settings: {
+                ...sourceSettings,
+                ...(typeof sourceSettings.tenant_id === 'string' && sourceSettings.tenant_id ? {} : { tenant_id: tenantId }),
+            },
         };
 
         // Compatibility requests carry explicit page/byte counters so a

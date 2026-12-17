@@ -422,6 +422,8 @@ export const cmsClient = {
                 "PODCAST_DISCOVERY",
                 "TWITTER",
                 "REDDIT",
+                "TIKTOK",
+                "INSTAGRAM",
                 "UPLOAD",
                 "MANUAL",
               ])
@@ -2650,6 +2652,231 @@ export const cmsClient = {
       body,
       undefined,
       undefined,
+      10_000,
+    );
+  },
+
+  /**
+   * GET /internal/short-form/policy
+   */
+  async getShortFormPolicy(
+    tenantId = "default",
+    requestId?: string,
+  ): Promise<{
+    tenant_id: string;
+    enabled: boolean;
+    min_transcript_words_news: number;
+    min_speech_wpm_pods: number;
+    max_daily_posts_per_source: number;
+    rehost_cover_images: boolean;
+    enable_dispatch_companion_audio: boolean;
+    max_companion_audio_sec: number;
+    enable_carousel_ocr: boolean;
+    min_carousel_ocr_confidence: number;
+    min_carousel_word_count: number;
+    max_carousel_slides: number;
+    enable_series_stitching: boolean;
+    enable_multi_voice_briefings: boolean;
+    series_buffer_window_hours: number;
+    min_series_cohesion: number;
+  }> {
+    return makeRequest(
+      "GET",
+      `/short-form/policy?tenant_id=${encodeURIComponent(tenantId)}`,
+      undefined,
+      requestId,
+      undefined,
+      5_000,
+    );
+  },
+
+  /**
+   * GET /internal/short-form/perspectives-policy
+   */
+  async getStoryPerspectivesPolicy(
+    tenantId = "default",
+    requestId?: string,
+  ): Promise<import("./types.js").StoryPerspectivesPolicy> {
+    return makeRequest<import("./types.js").StoryPerspectivesPolicy>(
+      "GET",
+      `/short-form/perspectives-policy?tenant_id=${encodeURIComponent(tenantId)}`,
+      undefined,
+      requestId,
+      undefined,
+      5_000,
+    );
+  },
+
+  /**
+   * POST /internal/short-form/decisions
+   */
+  async postShortFormDecision(
+    body: {
+      tenant_id: string;
+      source_id: string;
+      platform: "TIKTOK" | "INSTAGRAM";
+      external_id: string;
+      route_class: string;
+      confidence?: number | null;
+      decided_by: string;
+      downloaded_media: boolean;
+      content_item_id?: string | null;
+    },
+    requestId?: string,
+  ): Promise<unknown> {
+    return makeRequest(
+      "POST",
+      "/short-form/decisions",
+      body,
+      requestId,
+      undefined,
+      5_000,
+    );
+  },
+
+  /**
+   * POST /internal/content-items/:id/clip-anchors
+   */
+  async upsertClipAnchor(
+    parentContentItemId: string,
+    body: import("./types.js").UpsertClipAnchorRequest,
+    requestId?: string,
+    parentSignal?: AbortSignal,
+  ): Promise<{
+    anchor: import("./types.js").ShortFormClipAnchor;
+    clip_anchor_boost_score: number;
+  }> {
+    return makeRequest(
+      "POST",
+      `/content-items/${encodeURIComponent(parentContentItemId)}/clip-anchors`,
+      body,
+      requestId,
+      parentSignal,
+      5_000,
+    );
+  },
+
+  /**
+   * GET /internal/content-items/:id/clip-anchors
+   */
+  async listClipAnchors(
+    parentContentItemId: string,
+    tenantId?: string,
+    requestId?: string,
+    parentSignal?: AbortSignal,
+  ): Promise<{
+    anchors: import("./types.js").ShortFormClipAnchor[];
+    clip_anchor_boost_score: number;
+  }> {
+    const qs = tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : "";
+    return makeRequest(
+      "GET",
+      `/content-items/${encodeURIComponent(parentContentItemId)}/clip-anchors${qs}`,
+      undefined,
+      requestId,
+      parentSignal,
+      5_000,
+    );
+  },
+
+  /**
+   * POST /internal/short-form/series/parts
+   */
+  async upsertSeriesPart(
+    body: import("./types.js").UpsertSeriesPartRequest,
+    requestId?: string,
+    parentSignal?: AbortSignal,
+  ): Promise<{
+    buffer: import("./types.js").ShortFormSeriesBuffer;
+    part: import("./types.js").ShortFormSeriesPart;
+    part_count: number;
+  }> {
+    return makeRequest(
+      "POST",
+      "/short-form/series/parts",
+      body,
+      requestId,
+      parentSignal,
+      10_000,
+    );
+  },
+
+  /**
+   * GET /internal/short-form/series/ready
+   */
+  async listReadySeriesBuffers(
+    tenantId = "default",
+    limit = 10,
+    requestId?: string,
+    parentSignal?: AbortSignal,
+  ): Promise<{
+    buffers: import("./types.js").ShortFormSeriesBuffer[];
+  }> {
+    const qs = new URLSearchParams({
+      tenant_id: tenantId,
+      limit: String(limit),
+    });
+    return makeRequest(
+      "GET",
+      `/short-form/series/ready?${qs.toString()}`,
+      undefined,
+      requestId,
+      parentSignal,
+      10_000,
+    );
+  },
+
+  /**
+   * POST /internal/short-form/series/:id/complete
+   */
+  async completeSeriesBuffer(
+    bufferId: string,
+    payload:
+      | string
+      | {
+          tenant_id?: string;
+          published_content_id: string;
+          min_pairwise_cohesion?: number | null;
+          total_duration_sec?: number;
+        },
+    requestId?: string,
+    parentSignal?: AbortSignal,
+  ): Promise<{ buffer: import("./types.js").ShortFormSeriesBuffer }> {
+    const body =
+      typeof payload === "string"
+        ? { published_content_id: payload }
+        : payload;
+    return makeRequest(
+      "POST",
+      `/short-form/series/${encodeURIComponent(bufferId)}/complete`,
+      body,
+      requestId,
+      parentSignal,
+      10_000,
+    );
+  },
+
+  /**
+   * POST /internal/short-form/series/:id/fail
+   */
+  async failSeriesBuffer(
+    bufferId: string,
+    opts: {
+      tenant_id?: string;
+      state?: "failed" | "expired_insufficient";
+      min_pairwise_cohesion?: number | null;
+      reason?: string;
+      retryable?: boolean;
+    } = {},
+    requestId?: string,
+    parentSignal?: AbortSignal,
+  ): Promise<{ buffer: import("./types.js").ShortFormSeriesBuffer }> {
+    return makeRequest(
+      "POST",
+      `/short-form/series/${encodeURIComponent(bufferId)}/fail`,
+      opts,
+      requestId,
+      parentSignal,
       10_000,
     );
   },

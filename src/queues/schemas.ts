@@ -17,6 +17,8 @@ export type SourceType =
   | "PODCAST_DISCOVERY"
   | "TWITTER"
   | "REDDIT"
+  | "TIKTOK"
+  | "INSTAGRAM"
   | "UPLOAD"
   | "MANUAL";
 

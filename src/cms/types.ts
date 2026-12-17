@@ -14,6 +14,8 @@ export type SourceType =
   | "YOUTUBE"
   | "TWITTER"
   | "REDDIT"
+  | "TIKTOK"
+  | "INSTAGRAM"
   | "UPLOAD"
   | "MANUAL";
 export type ContentStatus =
@@ -91,12 +93,20 @@ export type TranscriptSource =
 
 // API Request/Response types
 
+export interface SlideGalleryItem {
+  index: number;
+  image_url: string;
+  alt_text: string;
+  ocr_confidence: number;
+}
+
 /**
  * POST /internal/content-items
  */
 export interface CreateContentItemRequest {
   idempotency_key: string;
   type: ContentType;
+  format?: string | null;
   source: SourceType;
   status: ContentStatus;
 
@@ -129,6 +139,15 @@ export interface CreateContentItemRequest {
   media_url?: string | null;
   thumbnail_url?: string | null;
   duration_sec?: number | null;
+
+  source_provenance?: Record<string, unknown> | null;
+  companion_audio_url?: string | null;
+  companion_audio_duration_sec?: number | null;
+  is_verified_official_source?: boolean;
+  slide_gallery?: SlideGalleryItem[] | null;
+  shared_audio_id?: string | null;
+  synthesis_mode?: "raw" | "stitched_series" | "creator_digest" | "multi_voice_briefing";
+  stitched_part_manifest?: StitchedPartManifestEntry[] | null;
 
   topic_tags?: string[];
   metadata?: Record<string, unknown>;
@@ -1018,6 +1037,8 @@ export interface InternalContentListItem {
   type: ContentType;
   source: SourceType;
   status: ContentStatus;
+  source_name?: string | null;
+  source_feed_url?: string | null;
   original_url: string;
   media_url?: string | null;
   playback_url?: string | null;
@@ -1139,4 +1160,136 @@ export interface ReportSourceRunRequest {
   provider_calls?: number;
   observed_bytes?: number;
   metadata?: Record<string, unknown>;
+}
+
+export interface StoryPerspectivesPolicy {
+  tenant_id: string;
+  enabled: boolean;
+  max_reactions_per_story: number;
+  max_per_creator_per_story: number;
+  min_cosine_attach: number;
+  allow_standalone_story: boolean;
+  updated_by?: string;
+  updated_at?: string;
+}
+
+export interface ShortFormClipAnchor {
+  id: string;
+  tenant_id: string;
+  parent_content_item_id: string;
+  clip_platform: "TIKTOK" | "INSTAGRAM";
+  clip_external_id: string;
+  clip_url: string;
+  clip_creator_handle?: string | null;
+  clip_views: number;
+  clip_likes: number;
+  matched_start_ms: number;
+  matched_end_ms: number;
+  match_confidence: number;
+  consumed_by_generation_id?: string | null;
+  created_at: string;
+}
+
+export interface UpsertClipAnchorRequest {
+  tenant_id: string;
+  clip_platform: "TIKTOK" | "INSTAGRAM";
+  clip_external_id: string;
+  clip_url: string;
+  clip_creator_handle?: string | null;
+  clip_views?: number;
+  clip_likes?: number;
+  matched_start_ms: number;
+  matched_end_ms: number;
+  match_confidence: number;
+}
+
+export type SeriesSynthesisMode =
+  | "stitched_series"
+  | "creator_digest"
+  | "multi_voice_briefing";
+
+export type SeriesBufferState =
+  | "collecting"
+  | "ready_to_stitch"
+  | "stitching"
+  | "published"
+  | "expired_insufficient"
+  | "failed";
+
+export interface StitchedPartManifestEntry {
+  part_ordinal: number;
+  title: string;
+  platform: "TIKTOK" | "INSTAGRAM" | string;
+  external_id: string;
+  creator_handle: string;
+  creator_display_name?: string | null;
+  original_url: string;
+  start_ms: number;
+  end_ms: number;
+  duration_ms: number;
+  published_at?: string;
+}
+
+export interface SeriesTranscriptSegment {
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
+export interface ShortFormSeriesPart {
+  id: string;
+  buffer_id: string;
+  part_ordinal: number;
+  platform: "TIKTOK" | "INSTAGRAM" | string;
+  external_id: string;
+  creator_handle: string;
+  creator_display_name?: string | null;
+  original_url: string;
+  s3_audio_key: string;
+  duration_ms: number;
+  transcript_segments: SeriesTranscriptSegment[];
+  published_at: string;
+  created_at: string;
+}
+
+export interface ShortFormSeriesBuffer {
+  id: string;
+  tenant_id: string;
+  mode: SeriesSynthesisMode;
+  platform: "TIKTOK" | "INSTAGRAM" | "MIXED";
+  creator_handle?: string | null;
+  story_id?: string | null;
+  series_key: string;
+  declared_total_parts?: number | null;
+  state: SeriesBufferState;
+  total_duration_sec: number;
+  min_pairwise_cohesion?: number | null;
+  closes_at: string;
+  published_content_id?: string | null;
+  created_at: string;
+  updated_at: string;
+  parts?: ShortFormSeriesPart[];
+}
+
+export interface UpsertSeriesPartRequest {
+  tenant_id?: string;
+  mode: SeriesSynthesisMode;
+  platform: "TIKTOK" | "INSTAGRAM" | "MIXED";
+  part_platform?: "TIKTOK" | "INSTAGRAM";
+  creator_handle?: string | null;
+  part_creator_handle: string;
+  creator_display_name?: string | null;
+  story_id?: string | null;
+  series_key: string;
+  declared_total_parts?: number | null;
+  is_explicit_final?: boolean;
+  window_hours?: number;
+  part_ordinal?: number;
+  external_id: string;
+  original_url: string;
+  s3_audio_key: string;
+  duration_ms: number;
+  transcript_segments?: SeriesTranscriptSegment[];
+  min_pairwise_cohesion?: number | null;
+  published_at?: string | null;
 }

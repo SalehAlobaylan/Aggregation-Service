@@ -23,6 +23,8 @@ const normalizersBySource: Map<SourceType, Normalizer> = new Map([
     ['PODCAST', podcastNormalizer],
     ['REDDIT', socialNormalizer],
     ['TWITTER', socialNormalizer],
+    ['TIKTOK', socialNormalizer],
+    ['INSTAGRAM', socialNormalizer],
     ['UPLOAD', manualNormalizer],
     ['MANUAL', manualNormalizer],
 ]);

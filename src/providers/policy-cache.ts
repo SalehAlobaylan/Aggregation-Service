@@ -81,6 +81,14 @@ export class ExternalPolicyCache {
         }
     }
 
+    invalidate(tenantId?: string): void {
+        if (tenantId) {
+            this.cache.delete(tenantId);
+            return;
+        }
+        this.cache.clear();
+    }
+
     clear(): void {
         this.cache.clear();
     }

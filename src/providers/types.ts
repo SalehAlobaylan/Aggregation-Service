@@ -21,7 +21,11 @@ export type CapabilityName =
     | 'tiktok.search'
     | 'tiktok.transcript'
     | 'tiktok.comments'
-    | 'instagram.profile_posts';
+    | 'tiktok.profile_videos'
+    | 'instagram.profile_posts'
+    | 'instagram.reels'
+    | 'instagram.reel_transcript'
+    | 'instagram.audio_reels';
 
 export type CapabilityStatus =
     | 'ok'

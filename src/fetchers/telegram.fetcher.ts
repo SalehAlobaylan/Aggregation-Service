@@ -60,7 +60,7 @@ export const telegramFetcher: Fetcher = {
         const telegramConfig = configInput as TelegramSourceConfig;
         const settings = parseTelegramSettings(telegramConfig);
 
-        const isTextOnly = settings.mediaTypes.length === 1 && settings.mediaTypes[0] === 'text';
+        const includesText = settings.mediaTypes.includes('text');
         const pullMode = telegramConfig.settings?.pull_mode;
 
         if (pullMode === 'monid') {
@@ -97,7 +97,7 @@ export const telegramFetcher: Fetcher = {
         }
 
         if (!config.telegramApiId || !config.telegramApiHash || !config.telegramSessionString) {
-            if (isTextOnly && pullMode !== 'native') {
+            if (includesText && pullMode !== 'native') {
                 const meshEnv = await executeCapability<TelegramChannelPostsInput, TelegramChannelPostsOutput>({
                     capability: 'telegram.channel_posts',
                     input: { channelUsername: settings.channelUsername, limit: settings.maxResults },
@@ -118,7 +118,11 @@ export const telegramFetcher: Fetcher = {
                     };
                 }
             }
-            throw new Error('Telegram is not configured. TELEGRAM_API_ID, TELEGRAM_API_HASH, and TELEGRAM_SESSION_STRING are required');
+            throw new Error(
+                includesText
+                    ? 'Telegram MTProto is not configured and Monid Tier 2 fallback is unavailable.'
+                    : 'Telegram MTProto is not configured. Audio/voice/video channels require TELEGRAM_API_ID, TELEGRAM_API_HASH, and TELEGRAM_SESSION_STRING (text channels can use Monid Tier 2 fallback).',
+            );
         }
 
         const rateCheck = await rateLimiter.consumeRateLimit('TELEGRAM', configInput.id);
@@ -289,7 +293,7 @@ export const telegramFetcher: Fetcher = {
         } catch (error) {
             const details = classifyTelegramError(error);
             if (details.transient) {
-                if (isTextOnly) {
+                if (includesText) {
                     const meshEnv = await executeCapability<TelegramChannelPostsInput, TelegramChannelPostsOutput>({
                         capability: 'telegram.channel_posts',
                         input: { channelUsername: settings.channelUsername, limit: settings.maxResults },

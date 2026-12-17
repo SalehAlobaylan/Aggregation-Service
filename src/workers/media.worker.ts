@@ -19,6 +19,7 @@ import { config } from "../config/index.js";
 // Media services
 import {
   downloadYouTube,
+  downloadShortFormMedia,
   downloadHttp,
   downloadTelegram,
   cleanupTempFile,
@@ -480,6 +481,14 @@ export async function processMediaJob(
       }
       downloadResult = await downloadTelegram(
         downloadRef,
+        contentItemId,
+        signal,
+        localReservation!.sourceDir,
+      );
+    } else if (sourceType === "TIKTOK" || sourceType === "INSTAGRAM") {
+      downloadResult = await downloadShortFormMedia(
+        sourceUrl,
+        sourceType,
         contentItemId,
         signal,
         localReservation!.sourceDir,
@@ -1257,6 +1266,13 @@ export async function processMediaJob(
     if (downloadResult.categories?.length)
       downloadMeta["categories"] = downloadResult.categories;
     const boundedCaptions = downloadResult.captions;
+    const monidSegments = extractMonotonicMonidSegments(
+      contentItem.metadata as Record<string, unknown> | undefined,
+    );
+    const monidLanguage =
+      typeof (contentItem.metadata as Record<string, unknown> | undefined)?.["language"] === "string"
+        ? String((contentItem.metadata as Record<string, unknown>)["language"])
+        : "ar";
     if (downloadResult.captionOutcome) downloadMeta['caption_acquisition_outcome'] = downloadResult.captionOutcome;
     if (
       boundedCaptions &&
@@ -1278,6 +1294,22 @@ export async function processMediaJob(
           "Caption artifact exceeded bounded text contract; Media STT will be used",
           { contentItemId, textLength: fullText.length },
         );
+      }
+    } else if (
+      (sourceType === "TIKTOK" || sourceType === "INSTAGRAM") &&
+      monidSegments.length > 0 &&
+      monidSegments.length <= 10_000
+    ) {
+      const fullText = captionsToFullText(monidSegments);
+      if (fullText.length <= 2_000_000) {
+        downloadMeta["caption_artifact"] = {
+          full_text: fullText,
+          language: monidLanguage,
+          segments: monidSegments,
+          source: "youtube_auto",
+          provider: "monid",
+          provenance: "monid_caption",
+        };
       }
     }
     const suitability = classifyMediaSuitability({
@@ -1601,6 +1633,46 @@ export async function processMediaJob(
         jobLogger.warn("Pre-screen caption import failed; continuing to STT", {
           contentItemId,
           error: capErr instanceof Error ? capErr.message : "Unknown error",
+        });
+      }
+    } else if (
+      !job.data.contentStage &&
+      (sourceType === "TIKTOK" || sourceType === "INSTAGRAM")
+    ) {
+      if (monidSegments.length > 0) {
+        const monidFullText = captionsToFullText(monidSegments);
+        try {
+          await importYouTubeCaptionViaMedia(
+            {
+              contentItemId,
+              fullText: monidFullText,
+              language: monidLanguage,
+              segments: monidSegments,
+              source: "youtube_auto",
+              provider: "monid",
+              provenance: "monid_caption",
+            },
+            { requestId: job.id, signal },
+          );
+          captionState = "youtube_auto";
+          captionText = monidFullText;
+          jobLogger.info("Monid timed caption transcript written via Media-Service", {
+            contentItemId,
+            sourceType,
+            provenance: "monid_caption",
+            segments: monidSegments.length,
+          });
+        } catch (capErr) {
+          jobLogger.warn("Monid timed caption import failed; falling back to Media-Service async STT", {
+            contentItemId,
+            sourceType,
+            error: capErr instanceof Error ? capErr.message : "Unknown error",
+          });
+        }
+      } else {
+        jobLogger.info("Short-form pod lacks monotonic Monid caption segments; falling back to Media-Service async STT", {
+          contentItemId,
+          sourceType,
         });
       }
     }
@@ -1993,6 +2065,32 @@ function audioArtifactExtension(
   }
   const ext = filePath.split(".").pop()?.toLowerCase();
   return ext && /^[a-z0-9]{2,8}$/.test(ext) ? ext : "m4a";
+}
+
+function extractMonotonicMonidSegments(
+  metadata: Record<string, unknown> | undefined,
+): Array<{ start: number; end: number; text: string }> {
+  if (!metadata) return [];
+  const raw = metadata["monidTranscriptSegments"];
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const parsed: Array<{ start: number; end: number; text: string }> = [];
+  let prevStart = -1;
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") return [];
+    const seg = entry as Record<string, unknown>;
+    const start = typeof seg["start"] === "number" ? seg["start"] : NaN;
+    const end = typeof seg["end"] === "number" ? seg["end"] : NaN;
+    const text = typeof seg["text"] === "string" ? seg["text"].trim() : "";
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start || !text) {
+      return [];
+    }
+    if (start < prevStart) {
+      return [];
+    }
+    prevStart = start;
+    parsed.push({ start, end, text });
+  }
+  return parsed;
 }
 
 function audioArtifactMime(
